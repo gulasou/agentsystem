@@ -1,0 +1,163 @@
+"""SQLite schema and one-way import of the pre-account demo catalog and orders."""
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import re
+
+import merchant
+import shop
+import tickets
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def main_schema(db):
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS customers (
+            id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, nickname TEXT NOT NULL,
+            password_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE'
+                CHECK(status IN ('ACTIVE','DISABLED')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS customer_sessions (
+            id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES customers(id),
+            token_hash TEXT NOT NULL UNIQUE, device_label TEXT, expires_at TEXT NOT NULL,
+            revoked_at TEXT, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS customer_addresses (
+            id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES customers(id),
+            recipient_name TEXT NOT NULL, recipient_phone TEXT NOT NULL, province TEXT NOT NULL,
+            city TEXT NOT NULL, district TEXT NOT NULL, detail_address TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0 CHECK(is_default IN (0,1)),
+            is_deleted INTEGER NOT NULL DEFAULT 0 CHECK(is_deleted IN (0,1)),
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_addr_customer ON customer_addresses(customer_id,is_deleted);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_default ON customer_addresses(customer_id)
+            WHERE is_default=1 AND is_deleted=0;
+        CREATE TABLE IF NOT EXISTS device_claim_logs (
+            id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES customers(id), store_id TEXT NOT NULL,
+            legacy_device_hash TEXT NOT NULL, claimed_order_count INTEGER NOT NULL, created_at TEXT NOT NULL
+        );
+    """)
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+    if "digest" in columns:
+        db.execute("ALTER TABLE sessions RENAME COLUMN digest TO token_hash")
+    if "revoked_at" not in columns:
+        db.execute("ALTER TABLE sessions ADD COLUMN revoked_at TEXT")
+    merchant.bootstrap(db)
+    db.commit()
+
+
+def store_schema(db, store_id):
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS products (
+            code TEXT PRIMARY KEY, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+            unit_spec TEXT NOT NULL DEFAULT '',
+            price_cents INTEGER NOT NULL CHECK(typeof(price_cents)='integer' AND price_cents>=0),
+            stock_qty INTEGER NOT NULL DEFAULT 0 CHECK(typeof(stock_qty)='integer' AND stock_qty>=0),
+            status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','OFF_SHELF')),
+            primary_image_url TEXT NOT NULL DEFAULT '', gallery_urls_json TEXT NOT NULL DEFAULT '[]'
+                CHECK(json_type(gallery_urls_json)='array' AND json_array_length(gallery_urls_json)<=9),
+            version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orders (
+            order_no TEXT PRIMARY KEY, store_id TEXT NOT NULL, customer_id TEXT, legacy_device_hash TEXT,
+            client_request_id TEXT NOT NULL, request_payload_hash TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('PENDING_PAYMENT','CANCELED','PAID','SHIPPED',
+                'COMPLETED','AFTER_SALE_OPEN','REFUNDED')),
+            currency TEXT NOT NULL DEFAULT 'CNY', subtotal_cents INTEGER NOT NULL CHECK(subtotal_cents>=0),
+            shipping_cents INTEGER NOT NULL DEFAULT 0 CHECK(shipping_cents>=0),
+            payable_cents INTEGER NOT NULL CHECK(payable_cents>=0), address_snapshot_json TEXT NOT NULL,
+            logistics_company TEXT, logistics_no TEXT, logistics_status TEXT
+                CHECK(logistics_status IN ('PENDING_SHIP','IN_TRANSIT','DELIVERED')),
+            payment_deadline_at TEXT NOT NULL, canceled_reason TEXT, paid_at TEXT, shipped_at TEXT,
+            completed_at TEXT, canceled_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            legacy_status TEXT, logistics_events_json TEXT NOT NULL DEFAULT '[]',
+            UNIQUE(store_id,customer_id,client_request_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_orders_customer_created ON orders(store_id,customer_id,created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_orders_legacy_claim ON orders(store_id,legacy_device_hash,customer_id);
+        CREATE TABLE IF NOT EXISTS order_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            product_code TEXT NOT NULL, product_name_snapshot TEXT NOT NULL,
+            product_image_snapshot TEXT NOT NULL DEFAULT '', unit_price_cents_snapshot INTEGER NOT NULL
+                CHECK(unit_price_cents_snapshot>=0), qty INTEGER NOT NULL CHECK(qty>0),
+            line_total_cents INTEGER NOT NULL CHECK(line_total_cents=unit_price_cents_snapshot*qty)
+        );
+        CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_no);
+        CREATE TABLE IF NOT EXISTS order_status_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            from_status TEXT, to_status TEXT NOT NULL, operator_type TEXT NOT NULL
+                CHECK(operator_type IN ('CUSTOMER','MERCHANT','SYSTEM')),
+            operator_id TEXT NOT NULL, reason TEXT, created_at TEXT NOT NULL
+        );
+    """)
+    catalog = {} if store_id else shop.BASE_PRODUCTS.copy()
+    for row in db.execute("SELECT * FROM settings WHERE category IN ('product','products') ORDER BY category"):
+        catalog[row["code"]] = json.loads(row["data"])
+    for code, item in catalog.items():
+        if not db.execute("SELECT 1 FROM products WHERE code=?", (code,)).fetchone():
+            insert_product(db, code, item, store_id)
+    for row in db.execute("""SELECT code,data FROM settings WHERE category IN ('order','orders')
+                             AND NOT EXISTS (SELECT 1 FROM orders WHERE order_no=settings.code)"""):
+        order = json.loads(row["data"])
+        device = order.get("legacy_device_hash") or order.get("customer", "")
+        if re.fullmatch("[0-9a-f]{64}", device):
+            import_order(db, store_id or "default", row["code"], order, device)
+
+
+def cents(item):
+    if "price_cents" in item:
+        return item["price_cents"]
+    price = item.get("specs", {}).get("售价", "")
+    match = re.fullmatch(r"[¥￥]?\s*(\d{1,8}(?:\.\d{1,2})?)\s*元?", price)
+    return int(Decimal(match[1]) * 100) if match else None
+
+
+def insert_product(db, code, item, store_id):
+    price = cents(item)
+    active = price is not None and item.get("active", True) and item.get("status", "ACTIVE") == "ACTIVE"
+    image = f"/static/{code}.svg" if not store_id and code in ("P-01", "P-02") else ""
+    stamp = now()
+    db.execute("""INSERT INTO products(code,name,summary,unit_spec,price_cents,stock_qty,status,
+                  primary_image_url,gallery_urls_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               (code, item["name"], item.get("summary", ""), item.get("unit_spec", ""), price or 0,
+                item.get("stock_qty", 50), "ACTIVE" if active else "OFF_SHELF",
+                item.get("primary_image_url") or image, json.dumps(item.get("gallery_urls", [])), stamp, stamp))
+
+
+def import_order(db, store_id, number, order, device):
+    # Demo orders never paid or reserved inventory. Archive without simulating payment or a restock.
+    stamp = datetime.fromisoformat(order["created"]).astimezone(timezone.utc).isoformat()
+    db.execute("""INSERT INTO orders(order_no,store_id,legacy_device_hash,client_request_id,
+                  request_payload_hash,status,subtotal_cents,payable_cents,address_snapshot_json,
+                  payment_deadline_at,canceled_reason,canceled_at,created_at,updated_at,legacy_status,
+                  logistics_company,logistics_no,logistics_events_json)
+                  VALUES (?,?,?,?,?,'CANCELED',?,?,'{}',?,'LEGACY_DEMO',?,?,?,?,?,?,?)""",
+               (number, store_id, device, "legacy:" + number, merchant.session_digest(number).hex(),
+                order["total"], order["total"], stamp, stamp, stamp, stamp, order["status"],
+                order.get("carrier"), order.get("tracking"), json.dumps(order.get("events", []))))
+    for item in order["items"]:
+        product = db.execute("SELECT * FROM products WHERE code=?", (item["sku"],)).fetchone()
+        db.execute("""INSERT INTO order_items(order_no,product_code,product_name_snapshot,
+                      product_image_snapshot,unit_price_cents_snapshot,qty,line_total_cents) VALUES(?,?,?,?,?,?,?)""",
+                   (number, item["sku"], product["name"] if product else item["sku"],
+                    product["primary_image_url"] if product else "", item["cents"], item["quantity"],
+                    item["cents"] * item["quantity"]))
+
+
+def initialize():
+    merchant.initialize()
+    tickets.initialize(tickets._db_path())
+    with merchant.database(merchant.account_path()) as db:
+        stores = db.execute("SELECT store_id FROM accounts WHERE store_id<>''").fetchall()
+    for row in stores:
+        merchant.initialize(merchant.Store(row["store_id"]))
+
+
+if __name__ == "__main__":
+    initialize()

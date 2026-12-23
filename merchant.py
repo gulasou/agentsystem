@@ -54,20 +54,21 @@ def account_path():
     return Path(os.environ.get("RAG_MERCHANT_DB") or ROOT / "merchant.db")
 
 
-def agent_token():
-    if token := os.environ.get("RAG_AGENT_TOKEN", "").strip():
-        return token
-    path = ROOT / "商家登录码.txt"
-    with LOCK:
-        if not path.exists():
-            with path.open("x", encoding="utf-8") as file:
-                file.write(secrets.token_urlsafe(24))
-        return path.read_text(encoding="utf-8").strip()
+def bootstrap(db):
+    password = os.environ.pop("RAG_AGENT_TOKEN", "").strip()
+    if not password or db.execute("SELECT 1 FROM accounts WHERE store_id=''").fetchone():
+        return
+    # Never replace a registered merchant's account or accept the bootstrap password as a session.
+    if not 8 <= len(password) <= 128:
+        raise ValueError("原店初始化密码长度应为 8 至 128 位")
+    salt = secrets.token_bytes(16)
+    db.execute("INSERT INTO accounts VALUES('default','','松屿生活',?,?)", (salt, password_hash(password, salt)))
 
 
 @contextmanager
 def database(path=None):
-    conn = sqlite3.connect(path or current.get().db_path)
+    conn = sqlite3.connect(path or current.get().db_path, timeout=15)
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     try:
         with conn:
@@ -77,6 +78,9 @@ def database(path=None):
 
 
 def initialize(store=None):
+    import migration
+    import tickets
+
     with database(store.db_path if store else account_path()) as db:
         if not store:
             db.executescript("""
@@ -85,9 +89,10 @@ def initialize(store=None):
                     salt BLOB NOT NULL, password_hash BLOB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS sessions(
-                    digest BLOB PRIMARY KEY, store_id TEXT NOT NULL, expires INTEGER NOT NULL
+                    token_hash BLOB PRIMARY KEY, store_id TEXT NOT NULL, expires INTEGER NOT NULL, revoked_at TEXT
                 );
             """)
+            migration.main_schema(db)
         db.executescript("""
             CREATE TABLE IF NOT EXISTS settings (
                 category TEXT, code TEXT, data TEXT, PRIMARY KEY(category, code)
@@ -101,6 +106,9 @@ def initialize(store=None):
             );
             CREATE INDEX IF NOT EXISTS by_conversation ON messages(conversation, id);
         """)
+        migration.store_schema(db, store.id if store else "")
+    if store and store.id:
+        tickets.initialize(store.db_path)
 
 
 class Credentials(BaseModel):
@@ -126,11 +134,13 @@ def create_session(db, store_id):
     token = secrets.token_urlsafe(32)
     now = int(time())
     db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
-    db.execute("INSERT INTO sessions VALUES(?,?,?)", (session_digest(token), store_id, now+12*3600))
+    db.execute("INSERT INTO sessions(token_hash,store_id,expires) VALUES(?,?,?)", (session_digest(token), store_id, now+12*3600))
     return {"token": token}
 
 
 def register(data: Registration):
+    if data.username == "default":
+        raise HTTPException(409, "此账号已保留")
     if not data.password.strip():
         raise HTTPException(422, "密码不能全为空格")
     store = Store(secrets.token_hex(12), data.name)
@@ -157,25 +167,23 @@ def login(data: Credentials):
 
 def logout(token):
     with database(account_path()) as db:
-        db.execute("DELETE FROM sessions WHERE digest=?", (session_digest(token),))
+        db.execute("UPDATE sessions SET revoked_at=CURRENT_TIMESTAMP WHERE token_hash=?", (session_digest(token),))
 
 
 def resolve_store(token, requested):
     # 先由服务端凭证确定管理权限，顾客链接只能选择公开店铺。
     if token:
-        if secrets.compare_digest(token.encode(), agent_token().encode()):
-            store = Store(agent=True)
-        else:
-            with database(account_path()) as db:
-                row = db.execute("""SELECT store_id,name FROM accounts JOIN sessions USING(store_id)
-                                    WHERE digest=? AND expires>?""", (session_digest(token), int(time()))).fetchone()
-            if not row:
-                raise HTTPException(401, "登录已失效，请重新登录")
-            store = Store(row["store_id"], row["name"], True)
+        with database(account_path()) as db:
+            row = db.execute("""SELECT store_id,name FROM accounts JOIN sessions USING(store_id)
+                                WHERE token_hash=? AND expires>? AND revoked_at IS NULL""",
+                             (session_digest(token), int(time()))).fetchone()
+        if not row:
+            raise HTTPException(401, "登录已失效，请重新登录")
+        store = Store(row["store_id"], row["name"], True)
         if requested is not None and requested != store.id:
             raise HTTPException(403, "此账号无权管理该店铺")
         return store
-    if requested is None:
+    if not requested:
         return Store()
     with database(account_path()) as db:
         row = db.execute("SELECT store_id,name FROM accounts WHERE store_id=?", (requested,)).fetchone()
@@ -188,7 +196,12 @@ def settings():
     result = {"products": {}, "articles": {}, "orders": {}, "logistics": {}}
     with database() as db:
         for row in db.execute("SELECT * FROM settings"):
-            result[row["category"]][row["code"]] = json.loads(row["data"])
+            category = {"product": "products", "order": "orders"}.get(row["category"], row["category"])
+            if category in result:
+                value = json.loads(row["data"])
+                if category == "orders" and value.get("customer") not in ("demo", "other"):
+                    continue
+                result[category][row["code"]] = value
     return result
 
 

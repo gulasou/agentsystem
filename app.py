@@ -2,12 +2,10 @@ import json
 import math
 import os
 import re
-import secrets
 from collections import Counter
-from datetime import datetime
-from decimal import Decimal
 from contextlib import asynccontextmanager
 from http.client import HTTPException as HTTPClientError
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.error import HTTPError
@@ -16,11 +14,16 @@ from urllib.request import Request, urlopen
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi import Request as WebRequest
 from starlette.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as WebError
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+import commerce
+import customer
 import merchant
+import migration
 import shop
 import tickets
 
@@ -71,7 +74,7 @@ def build_scope(subset):
 BASE_ARTICLES = articles
 
 
-def refresh_store(saved):
+def refresh_store(saved, *, structured=True):
     store = merchant.current.get()
     store.articles = ({} if store.id else BASE_ARTICLES) | saved["articles"]
     visible = {k: v for k, v in store.articles.items() if v.get("active", True)}
@@ -80,48 +83,52 @@ def refresh_store(saved):
         "agent": build_scope(visible),
     }
     store.catalog = ({} if store.id else shop.BASE_PRODUCTS) | saved["products"]
+    if structured:
+        commerce.legacy_catalog(store.catalog)
     store.products = {k: v for k, v in store.catalog.items() if v.get("active", True)}
     store.orders = ({} if store.id else shop.BASE_ORDERS) | saved["orders"]
+    if structured and (store.agent or store.customer != shop.DEMO_CUSTOMER):
+        commerce.legacy_orders(store)
     store.remote = not store.id and saved["logistics"].get("remote", False)
 
 
-refresh_store({"articles": {}, "products": {}, "orders": {}, "logistics": {}})
+refresh_store({"articles": {}, "products": {}, "orders": {}, "logistics": {}}, structured=False)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    merchant.initialize()
-    merchant.agent_token()
+    migration.initialize()
     yield
 
 
 async def store_context(request: WebRequest):
-    requested = request.path_params.get("store_id", request.query_params.get("store"))
+    path = request.url.path
+    requested = request.path_params.get("store_id", request.query_params.get("store_id", request.query_params.get("store")))
+    if requested == "default":
+        requested = ""
     token = request.headers.get("X-Agent-Token", "").strip()
+    merchant_route = (path.startswith("/admin/api/") or path == "/auth/logout"
+                      or (path == "/tickets" and request.method == "GET")
+                      or (path.startswith("/tickets/") and path.endswith("/reply")))
+    if merchant_route:
+        token = customer.bearer(request) or token
+        if not token:
+            customer.fail(401, "AUTH_REQUIRED", "请先登录商家后台")
     store = await run_in_threadpool(merchant.resolve_store, token, requested)
-    customer = request.headers.get("X-Customer-Token")
-    if customer is not None:
-        if not re.fullmatch("[a-f0-9]{32}", customer):
-            raise HTTPException(401, "顾客凭证无效")
-        store.customer = merchant.session_digest(customer).hex()
+    request.state.merchant_token = token
+    if path == "/chat" and not store.agent and request.headers.get("authorization"):
+        store.customer = await run_in_threadpool(customer.require_customer, request)
     handle = merchant.current.set(store)
     try:
-        if not request.url.path.startswith(("/chat/updates", "/auth/", "/admin/api/conversations")):
+        if not path.startswith(("/api/v1/", "/chat/updates", "/auth/", "/admin/api/conversations", "/admin/api/stores/")):
             await run_in_threadpool(lambda: refresh_store(merchant.settings()))
         yield
     finally:
         merchant.current.reset(handle)
 
 
-def get_role(x_agent_token: str | None = Header(default=None)) -> str:
-    if merchant.current.get().agent:
-        return "agent"
-    if not x_agent_token or not x_agent_token.strip():
-        return "customer"
-    expected = merchant.agent_token()
-    if expected and secrets.compare_digest(x_agent_token.strip().encode(), expected.encode()):
-        return "agent"
-    raise HTTPException(401, "无效的坐席凭证")
+def get_role() -> str:
+    return "agent" if merchant.current.get().agent else "customer"
 
 
 def resolve_role(role) -> str:
@@ -129,6 +136,54 @@ def resolve_role(role) -> str:
 
 
 app = FastAPI(title="商家智能客服（本地演示）", lifespan=lifespan, dependencies=[Depends(store_context)])
+
+
+app.include_router(customer.router)
+app.include_router(commerce.router)
+
+
+@app.middleware("http")
+async def protect_credentials(request: WebRequest, call_next):
+    if any(key.lower() in {"token", "access_token", "ticket_token"} for key in request.query_params):
+        # Uvicorn formats its access log from this scope when the response starts.
+        request.scope["query_string"] = b""
+        return JSONResponse({"error": {"code": "TOKEN_IN_QUERY_FORBIDDEN", "message": "禁止在网址中传递令牌",
+                                       "details": {}}}, status_code=400)
+    sensitive = request.url.path.startswith(("/auth/", "/api/v1/customer/", "/tickets")) or any(
+        key in request.headers for key in ("authorization", "x-agent-token", "x-ticket-token"))
+    if sensitive and request.url.scheme != "https" and request.client:
+        try:
+            local = ip_address(request.client.host).is_loopback
+        except ValueError:
+            local = request.client.host == "testclient"
+        if not local:
+            return JSONResponse({"error": {"code": "HTTPS_REQUIRED", "message": "请通过 HTTPS 访问",
+                                           "details": {}}}, status_code=400)
+    return await call_next(request)
+
+
+@app.exception_handler(WebError)
+async def http_error(request: WebRequest, exc):
+    error = exc.detail
+    if not isinstance(error, dict):
+        codes = {401: "TOKEN_INVALID_OR_EXPIRED", 403: "FORBIDDEN_CROSS_STORE", 404: "RESOURCE_NOT_FOUND",
+                 409: "CONFLICT", 422: "VALIDATION_ERROR"}
+        code = codes.get(exc.status_code, "HTTP_ERROR")
+        if exc.status_code == 401 and request.url.path == "/auth/login":
+            code = "INVALID_CREDENTIALS"
+        error = {"code": code, "message": exc.detail, "details": {}}
+    result = {"error": error}
+    if request.url.path.startswith(("/auth/", "/admin/api/")):
+        result["detail"] = error["message"]
+    return JSONResponse(result, status_code=exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: WebRequest, exc):
+    fields = [".".join(map(str, e["loc"][1:])) for e in exc.errors()]
+    code = "INVALID_ORDER_ITEMS" if request.url.path.endswith("/orders") else "VALIDATION_ERROR"
+    return JSONResponse({"error": {"code": code, "message": "请检查提交的字段", "details": {"fields": fields}}},
+                        status_code=422)
 
 
 @app.post("/auth/register", status_code=201)
@@ -142,8 +197,8 @@ def login(body: merchant.Credentials):
 
 
 @app.post("/auth/logout")
-def logout(x_agent_token: str = Header()):
-    merchant.logout(x_agent_token.strip())
+def logout(request: WebRequest):
+    merchant.logout(request.state.merchant_token)
     return {"ok": True}
 
 
@@ -152,77 +207,6 @@ def demo_shop():
     store = merchant.current.get()
     topics = [v["title"] for v in store.scopes["customer"][0].values()][:4] if store.id else []
     return {**shop.demo_shop(), "topics": topics}
-
-
-class CartItem(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    sku: str = Field(pattern=r"^P-\d{2,9}$")
-    quantity: int = Field(ge=1, le=99)
-    cents: int = Field(gt=0)
-
-
-class Checkout(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    request_id: str = Field(pattern="^[a-f0-9]{32}$")
-    items: list[CartItem] = Field(min_length=1, max_length=100)
-
-
-def unit_price(product):
-    match = re.fullmatch(r"[¥￥]?\s*(\d{1,8}(?:\.\d{1,2})?)\s*元?", product["specs"]["售价"])
-    return int(Decimal(match[1])*100) if match else None
-
-
-def mall_customer():
-    customer = merchant.current.get().customer
-    if customer == shop.DEMO_CUSTOMER:
-        raise HTTPException(401, "需要顾客凭证")
-    return customer
-
-
-@app.get("/mall")
-def mall():
-    customer = mall_customer()
-    store = merchant.current.get()
-    products = [{"id": sku, "name": p["name"], "specs": p["specs"], "cents": unit_price(p)}
-                for sku, p in store.products.items()]
-    orders = [{"number": number, **{k: o[k] for k in ("name", "created", "total", "status")}}
-              for number, o in store.orders.items() if o["customer"] == customer]
-    return {"id": store.id, "name": store.name, "products": products,
-            "orders": sorted(orders, key=lambda o: o["created"], reverse=True)}
-
-
-@app.post("/mall/orders")
-def checkout(body: Checkout):
-    customer = mall_customer()
-    with merchant.LOCK:
-        refresh_store(merchant.settings())
-        store = merchant.current.get()
-        items = [item.model_dump() for item in body.items]
-        for number, order in store.orders.items():
-            if order["customer"] == customer and order.get("request_id") == body.request_id:
-                if items != order["items"]:
-                    raise HTTPException(409, "请重新确认购物车")
-                return {"number": number, "total": order["total"]}
-        if len({item.sku for item in body.items}) != len(items):
-            raise HTTPException(422, "购物车中有重复商品")
-        names = []
-        total = 0
-        for item in body.items:
-            product = store.products.get(item.sku)
-            if not product or unit_price(product) != item.cents:
-                raise HTTPException(409, "商品已下架或价格有变，请刷新后确认")
-            names.append(f"{product['name']} × {item.quantity}")
-            total += item.cents * item.quantity
-        number = str(10**15 + secrets.randbelow(9*10**15))
-        if number in store.orders or any(o.get("tracking") == number for o in store.orders.values()):
-            raise HTTPException(409, "生成订单号失败，请重试")
-        created = datetime.now().isoformat(sep=" ", timespec="seconds")
-        merchant.save("orders", {number: {
-            "customer": customer, "request_id": body.request_id, "items": items, "total": total,
-            "name": "、".join(names), "created": created, "status": "待发货",
-            "events": [created + "  模拟订单已提交，等待商家发货"],
-        }})
-        return {"number": number, "total": total}
 
 
 @app.get("/articles/{article_id}", response_class=PlainTextResponse)
@@ -508,14 +492,15 @@ class TicketReplyRequest(BaseModel):
 
 
 @app.post("/tickets", status_code=201, summary="创建转人工工单")
-def create_ticket_endpoint(body: TicketCreateRequest, role: str = Depends(get_role)):
+def create_ticket_endpoint(body: TicketCreateRequest, role: str = Depends(get_role),
+                           user: str | None = Depends(customer.optional_customer)):
     scoped_articles = merchant.current.get().scopes[resolve_role(role)][0]
     checked = [
         item for item in dict.fromkeys(code.strip().upper() for code in body.checked_articles)
         if item in scoped_articles or item in merchant.current.get().products
     ]
     summary = body.summary or f"客户提问：{body.question}"
-    return tickets.create_ticket(body.question, summary, checked, body.contact)
+    return tickets.create_ticket(body.question, summary, checked, body.contact, customer_id=user)
 
 
 @app.get("/tickets", summary="坐席查看工单列表")
@@ -529,19 +514,20 @@ def list_tickets_endpoint(
 
 
 @app.get("/tickets/{ticket_id}", summary="查看单条工单状态与回复")
-def get_ticket_endpoint(
-    ticket_id: str,
-    token: str | None = Query(default=None),
-    role: str = Depends(get_role),
-):
-    found = tickets.get_ticket(ticket_id)
-    if resolve_role(role) == "agent":
-        if found is None:
-            raise HTTPException(404, "未找到工单")
-        return found[0]
-    if not token or found is None or not secrets.compare_digest(token, found[1]):
-        raise HTTPException(403, "无权查看该工单")
-    return found[0]
+def get_ticket_endpoint(ticket_id: str, x_ticket_token: str | None = Header(None),
+                        user: str | None = Depends(customer.optional_customer)):
+    return tickets.customer_ticket(ticket_id, x_ticket_token, user)
+
+
+class TicketMessage(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+@app.post("/tickets/{ticket_id}/messages")
+def add_ticket_message(ticket_id: str, body: TicketMessage, x_ticket_token: str | None = Header(None),
+                       user: str | None = Depends(customer.optional_customer)):
+    return tickets.customer_ticket(ticket_id, x_ticket_token, user, body.message)
 
 
 @app.post("/tickets/{ticket_id}/reply", summary="坐席回复并处理工单")
@@ -564,6 +550,8 @@ def require_agent(role: str = Depends(get_role)):
 
 
 admin = APIRouter(prefix="/admin/api", dependencies=[Depends(require_agent)])
+admin.put("/stores/{store_id}/products/{code}")(commerce.put_product)
+admin.put("/stores/{store_id}/orders/{order_no}/logistics")(commerce.update_logistics)
 
 
 @admin.get("/store")
@@ -596,7 +584,9 @@ def import_products(items: dict[str, merchant.Product]):
             if key in merchant.current.get().catalog:
                 raise HTTPException(409, f"{key} 已存在，请使用编辑功能。此次未导入任何商品。")
             new[key] = item.model_dump()
-        return publish("products", new)
+        commerce.save_legacy_products(new, create=True)
+        refresh_store(merchant.settings())
+        return {"saved": list(new)}
 
 
 @admin.put("/products/{sku}")
@@ -604,7 +594,9 @@ def edit_product(sku: str, item: merchant.Product):
     with merchant.LOCK:
         if sku not in merchant.current.get().catalog:
             raise HTTPException(404, "商品不存在")
-        return publish("products", {sku: item.model_dump()})
+        commerce.save_legacy_products({sku: item.model_dump()})
+        refresh_store(merchant.settings())
+        return {"saved": [sku]}
 
 
 @admin.put("/articles/{code}")
@@ -628,6 +620,15 @@ def edit_article(code: str, item: merchant.Article):
 @admin.put("/orders/{number}")
 def edit_order(number: str, data: merchant.Shipment):
     with merchant.LOCK:
+        with merchant.database() as db:
+            row = db.execute("SELECT status FROM orders WHERE order_no=?", (number,)).fetchone()
+        if row:
+            if row["status"] not in ("PAID", "SHIPPED"):
+                customer.fail(409, "ORDER_NOT_PAID", "未支付订单不能发货")
+            if data.status not in ("PENDING_SHIP", "IN_TRANSIT", "DELIVERED") or not data.carrier or not data.tracking:
+                raise HTTPException(422, "请填写有效的物流状态、承运商及运单号")
+            return commerce.save_logistics(merchant.current.get().id, number, commerce.Logistics(
+                logistics_company=data.carrier, logistics_no=data.tracking, logistics_status=data.status), data.events)
         if number not in merchant.current.get().orders:
             raise HTTPException(404, "未找到订单")
         if data.tracking and (data.tracking in merchant.current.get().orders or any(

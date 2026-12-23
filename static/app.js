@@ -220,8 +220,10 @@ function renderCustomerTicket(ticket) {
 
 async function refreshCustomerTicket() {
   if (!state.lastTicket) return;
-  const { ticket_id, access_token } = state.lastTicket;
-  const res = await shopFetch(`/tickets/${encodeURIComponent(ticket_id)}?token=${encodeURIComponent(access_token)}`);
+  const { ticket_id, ticket_token } = state.lastTicket;
+  const res = await shopFetch(`/tickets/${encodeURIComponent(ticket_id)}`, {
+    headers: { "X-Ticket-Token": ticket_token }, cache: "no-store"
+  });
   if (res.ok) renderCustomerTicket(await res.json());
 }
 
@@ -273,7 +275,7 @@ el("ticketForm").addEventListener("submit", async (e) => {
   });
   if (!res.ok) return;
   const ticket = await res.json();
-  state.lastTicket = { ticket_id: ticket.ticket_id, access_token: ticket.access_token };
+  state.lastTicket = { ticket_id: ticket.ticket_id, ticket_token: ticket.ticket_token };
   el("handoffPanel").classList.add("hidden");
   renderCustomerTicket(ticket);
 });

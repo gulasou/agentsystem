@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
+import merchant
 from app import (
     ChatRequest,
     TicketCreateRequest,
@@ -31,14 +32,19 @@ def fake_completion(answer: str, quote: str):
 class PermissionFilteringTest(unittest.TestCase):
     @patch.dict(os.environ, {"RAG_AGENT_TOKEN": "test-merchant"})
     def test_role_authentication(self):
-        self.assertEqual(get_role(None), "customer")
-        self.assertEqual(get_role("  "), "customer")
-        self.assertEqual(get_role("test-merchant"), "agent")
-        with self.assertRaises(HTTPException):
-            get_role("demo-agent-token")
-        with self.assertRaises(HTTPException) as ctx:
-            get_role("wrong-token")
-        self.assertEqual(ctx.exception.status_code, 401)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"RAG_MERCHANT_DB": str(Path(tmp) / "main.db")}):
+            merchant.initialize()
+            self.assertEqual(get_role(), "customer")
+            token = merchant.login(merchant.Credentials(username="default", password="test-merchant"))["token"]
+            handle = merchant.current.set(merchant.resolve_store(token, None))
+            try:
+                self.assertEqual(get_role(), "agent")
+            finally:
+                merchant.current.reset(handle)
+            for invalid in ("test-merchant", "demo-agent-token", "wrong-token"):
+                with self.assertRaises(HTTPException) as ctx:
+                    merchant.resolve_store(invalid, None)
+                self.assertEqual(ctx.exception.status_code, 401)
 
     def test_pre_retrieval_permission_filtering(self):
         for query in ["赔付上限", "INT-01", "财务加急"]:
@@ -92,11 +98,11 @@ class TicketWorkflowTest(unittest.TestCase):
                         checked_articles=["AS-06", "INT-01"],
                         contact="订单 20261202001",
                     ),
-                    role="customer",
+                    role="customer", user=None,
                 )
                 self.assertEqual(created["ticket_id"], "TK-0001")
                 self.assertEqual(created["status"], "open")
-                self.assertTrue(created["access_token"])
+                self.assertTrue(created["ticket_token"])
                 self.assertEqual(created["checked_articles"], ["AS-06"])
 
                 with self.assertRaises(HTTPException) as list_err:
@@ -108,8 +114,8 @@ class TicketWorkflowTest(unittest.TestCase):
                 self.assertEqual(reply_err.exception.status_code, 403)
 
                 with self.assertRaises(HTTPException) as bad_tok:
-                    get_ticket_endpoint("TK-0001", token="wrong", role="customer")
-                self.assertEqual(bad_tok.exception.status_code, 403)
+                    get_ticket_endpoint("TK-0001", x_ticket_token="wrong", user=None)
+                self.assertEqual(bad_tok.exception.status_code, 401)
 
                 inbox = list_tickets_endpoint(role="agent")["tickets"]
                 self.assertEqual(len(inbox), 1)
@@ -124,6 +130,6 @@ class TicketWorkflowTest(unittest.TestCase):
                 self.assertEqual(resolved["status"], "resolved")
                 self.assertIn("加急核实", resolved["agent_reply"])
 
-                fetched = get_ticket_endpoint("TK-0001", token=created["access_token"], role="customer")
+                fetched = get_ticket_endpoint("TK-0001", x_ticket_token=created["ticket_token"], user=None)
                 self.assertEqual(fetched["status"], "resolved")
                 self.assertEqual(fetched["agent_reply"], resolved["agent_reply"])

@@ -44,6 +44,16 @@ class StoreIsolationTest(unittest.TestCase):
             time.sleep(0.02)
         else:
             raise RuntimeError("隔离服务未启动")
+        cls.original = cls.api("/auth/login", {"username":"default","password":"original-store-only"})["token"]
+        cls.users = []
+        for i in range(3):
+            phone = f"1390000000{i}"
+            customer = cls.api("/api/v1/customer/register", {"phone":phone, "password":"test1234"}, expected=201)
+            user = customer["access_token"]
+            address = cls.api("/api/v1/customer/addresses", dict(recipient_name="测试", recipient_phone=phone,
+                              province="浙江", city="杭州", district="西湖", detail_address="测试路一号"),
+                              customer=user, expected=201)
+            cls.users.append((user, address["id"]))
         cls.shops = []
         for i, price in enumerate([38, 52]):
             data = {"username":f"store_{i}", "name":f"测试店{i}", "password":"Test pass1234"}
@@ -60,10 +70,12 @@ class StoreIsolationTest(unittest.TestCase):
                 cls.api("/admin/api/articles/new", {"title":title,"text":text,"visibility":scope},token,"PUT")
 
     @classmethod
-    def api(cls, path, data=None, token=None, method=None, expected=200, conversation=None, customer=None):
+    def api(cls, path, data=None, token=None, method=None, expected=200, conversation=None, customer=None, ticket=None):
         headers = {"Content-Type":"application/json"}
         if customer:
-            headers["X-Customer-Token"] = customer
+            headers["Authorization"] = "Bearer " + customer
+        if ticket:
+            headers["X-Ticket-Token"] = ticket
         if token:
             headers["X-Agent-Token"] = token
         if conversation:
@@ -82,16 +94,17 @@ class StoreIsolationTest(unittest.TestCase):
             return response.read().decode()
 
     def test_mall_checkout_and_shipping(self):
-        a, b = "a"*32, "b"*32
+        (a, address), (b, _) = self.users[:2]
         token, query = self.shops[0]
         other = self.shops[1][1]
         catalog = self.api("/mall"+query, customer=a)
         self.assertEqual(catalog["products"][0]["cents"], 3800)
-        cart = {"request_id":"c"*32, "items":[{"sku":"P-01","quantity":2,"cents":3800}]}
+        cart = {"client_request_id":"c"*32, "address_id":address,
+                "items":[{"product_code":"P-01","qty":2,"expected_unit_price_cents":3800}]}
         self.api("/mall/orders"+query, cart, expected=401)
-        placed = self.api("/mall/orders"+query, cart, customer=a)
-        self.assertEqual(placed, self.api("/mall/orders"+query, cart, customer=a))
-        self.assertEqual(placed["total"], 7600)
+        placed = self.api("/mall/orders"+query, cart, customer=a, expected=201)
+        self.assertEqual(placed | {"idempotent_replay":True}, self.api("/mall/orders"+query, cart, customer=a))
+        self.assertEqual(placed["payable_cents"], 7600)
         orders = self.api("/mall"+query, customer=a)["orders"]
         self.assertEqual(len(orders), 1)
         number = orders[0]["number"]
@@ -99,6 +112,10 @@ class StoreIsolationTest(unittest.TestCase):
         self.assertEqual(self.api("/mall"+other, customer=a)["orders"], [])
         self.assertEqual(self.api("/demo/shop"+query)["orders"], [])
         self.api("/admin/api/orders/"+number, {"status":"运输中", "tracking":"SF12345678",
+                 "events":["已揽收"], "carrier":"顺丰"}, token, "PUT", 409)
+        with merchant.database(merchant.Store(query.split("=")[1]).db_path) as db:
+            db.execute("UPDATE orders SET status='PAID' WHERE order_no=?", (number,))
+        self.api("/admin/api/orders/"+number, {"status":"IN_TRANSIT", "tracking":"SF12345678",
                  "events":["已揽收"], "carrier":"顺丰"}, token, "PUT")
         message = {"question":"查物流 "+number}
         self.assertEqual(self.api("/chat"+query, message, customer=a)["shipment"]["events"], ["已揽收"])
@@ -107,16 +124,17 @@ class StoreIsolationTest(unittest.TestCase):
         self.assertNotIn("shipment", self.api("/chat"+query, {"question":"SF12345678"}, customer=b))
 
     def test_mall_rejects_invalid_cart_atomically(self):
-        customer = "d"*32
-        item = {"sku":"P-01","quantity":1,"cents":8900}
-        for changes, status in [({"sku":"P-99"},409), ({"cents":1},409), ({"quantity":0},422)]:
-            cart = {"request_id":"e"*32, "items":[{"sku":"P-02","quantity":1,"cents":6900}, item | changes]}
+        customer, address = self.users[2]
+        item = {"product_code":"P-01","qty":1,"expected_unit_price_cents":8900}
+        for changes, status in [({"product_code":"P-99"},404), ({"expected_unit_price_cents":1},409), ({"qty":0},422)]:
+            cart = {"client_request_id":"e"*32, "address_id":address,
+                    "items":[{"product_code":"P-02","qty":1,"expected_unit_price_cents":6900}, item | changes]}
             self.api("/mall/orders", cart, customer=customer, expected=status)
         self.assertEqual(self.api("/mall", customer=customer)["orders"], [])
 
     def test_mall_unpublished_and_changed_prices(self):
-        customer = "f"*32
-        token = "original-store-only"
+        customer, address = self.users[2]
+        token = self.original
         sku = "P-88"
         product = {"name":"小茶壶","specs":{"售价":"￥19.90"}}
         self.api("/admin/api/products", {sku:product}, token)
@@ -124,7 +142,8 @@ class StoreIsolationTest(unittest.TestCase):
             products = self.api("/mall", customer=customer)["products"]
             return next((p["cents"] for p in products if p["id"] == sku), None)
         self.assertEqual(price(), 1990)
-        cart = {"request_id":"1"*32, "items":[{"sku":sku,"quantity":1,"cents":1990}]}
+        cart = {"client_request_id":"1"*32, "address_id":address,
+                "items":[{"product_code":sku,"qty":1,"expected_unit_price_cents":1990}]}
         for value in ["20 元", "面议"]:
             product["specs"]["售价"] = value
             self.api("/admin/api/products/"+sku, product, token, "PUT")
@@ -146,7 +165,7 @@ class StoreIsolationTest(unittest.TestCase):
         self.api("/admin/api/store",token=token,expected=401)
         expired = self.api("/auth/login",user)["token"]
         with merchant.database() as db:
-            db.execute("UPDATE sessions SET expires=0 WHERE digest=?", (merchant.session_digest(expired),))
+            db.execute("UPDATE sessions SET expires=0 WHERE token_hash=?", (merchant.session_digest(expired),))
             row = db.execute("SELECT salt,password_hash FROM accounts WHERE username='store_0'").fetchone()
             self.assertNotIn(user["password"].encode(),row["password_hash"])
             self.assertGreaterEqual(len(row["salt"]),16)
@@ -170,9 +189,9 @@ class StoreIsolationTest(unittest.TestCase):
     def test_cross_store_access(self):
         (a, qa), (b, qb) = self.shops
         self.api("/admin/api/store"+qb,token=a,expected=403)
-        self.api("/admin/api/store"+qa,token="original-store-only",expected=403)
+        self.api("/admin/api/store"+qa,token=self.original,expected=403)
         self.api("/admin/api/articles/new"+qa,{},b,"PUT",403)
-        self.api("/admin/api/store"+qa,expected=403)
+        self.api("/admin/api/store"+qa,expected=401)
         self.api("/demo/shop?store=unknown",expected=404)
         self.assertEqual(self.api("/demo/shop"+qa)["topics"],["退货期限","发票申请"])
         self.assertEqual(self.api("/demo/shop"+qb)["orders"],[])
@@ -183,7 +202,8 @@ class StoreIsolationTest(unittest.TestCase):
         ticket = self.api("/tickets"+qa,{"question":"甲店工单"},expected=201)
         self.assertEqual(self.api("/tickets",token=b)["tickets"],[])
         self.api("/tickets/"+ticket["ticket_id"]+"/reply",{"reply":"其他店回复"},b,expected=404)
-        self.api("/tickets/"+ticket["ticket_id"]+qb+"&token="+ticket["access_token"],expected=403)
+        self.api("/tickets/"+ticket["ticket_id"]+qb,ticket=ticket["ticket_token"],expected=404)
+        self.api("/tickets/"+ticket["ticket_id"]+qb+"&token="+ticket["ticket_token"],expected=400)
         self.assertEqual(self.api("/demo/shop")["name"],"松屿生活")
 
     def test_qwen_receives_only_current_public_material(self):
