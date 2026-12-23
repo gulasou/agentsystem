@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="cup">
+      <stop stop-color="#2c5148"/><stop offset=".3" stop-color="#618378"/>
+      <stop offset=".75" stop-color="#3d675b"/><stop offset="1" stop-color="#22473e"/>
+    </linearGradient>
+  </defs>
+  <path fill="#e0e9df" d="M0 0h100v100H0z"/>
+  <ellipse cx="53" cy="88" rx="22" ry="3" fill="#b4c9bc"/>
+  <g transform="rotate(10 50 50)">
+    <rect x="33" y="12" width="34" height="76" rx="7" fill="url(#cup)"/>
+    <path d="M33 30h34" stroke="#16382d" stroke-width="3"/>
+    <path d="M33 32h34" stroke="#d3c6a6" stroke-width="2"/>
+    <ellipse cx="50" cy="15" rx="15" ry="3" fill="#719485"/>
+    <path d="m44 71 6-9 6 9m-11-4 5-8 5 8m-5 3v4" fill="none" stroke="#d9ddc3" stroke-width="1.4"/>
+  </g>
+</svg>

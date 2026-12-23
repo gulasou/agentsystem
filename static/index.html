@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>商家智能客服</title>
+  <link rel="icon" href="/static/P-01.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1><b id="storeName"></b> <span>商家智能客服</span></h1>
+      <p id="roleHint" class="muted"></p>
+    </div>
+    <a href="/admin" target="_blank" rel="noopener" class="admin-link">商家后台 ↗</a>
+  </header>
+
+  <main class="layout">
+    <section id="chatView" class="panel">
+      <div class="row between chat-head">
+        <strong id="assistantName">店铺助手</strong>
+        <button id="resetChatBtn" type="button" class="link-btn">新对话</button>
+      </div>
+      <div id="messages" class="messages" role="log" aria-label="对话记录"></div>
+      <div class="samples hidden">
+        <button type="button" class="sample-btn" data-q="保温杯能保温多久？">保温杯能保温多久？</button>
+        <button type="button" class="sample-btn" data-q="帆布包能装 A4 文件吗？">能装 A4 文件吗？</button>
+        <button type="button" class="sample-btn" data-q="我的快递到哪了？">查物流</button>
+        <button type="button" class="sample-btn" data-q="退货运费谁出？">退货运费谁出？</button>
+      </div>
+      <div id="followUpBar" class="followup hidden">
+        <span id="followUpText"></span>
+      </div>
+      <form id="chatForm" class="chat-form">
+        <input id="questionInput" type="text" aria-label="咨询内容" placeholder="输入商品问题、订单号或售后问题…" maxlength="300" required>
+        <button type="submit">发送</button>
+        <button id="openHandoffBtn" type="button" class="secondary">转人工</button>
+      </form>
+
+      <section id="handoffPanel" class="card hidden">
+        <h3>创建转人工工单</h3>
+        <form id="ticketForm" class="stack">
+          <label>客户问题 <input id="ticketQuestion" type="text" maxlength="300" required></label>
+          <label>对话摘要 <textarea id="ticketSummary" rows="3" maxlength="2000"></textarea></label>
+          <label>联系方式或订单号（选填） <input id="ticketContact" type="text" maxlength="120" placeholder="例如：订单 20261202001 / 手机尾号 1234"></label>
+          <div id="ticketChecked" class="muted"></div>
+          <div class="row">
+            <button type="submit">提交工单</button>
+            <button id="cancelHandoffBtn" type="button" class="secondary">收起</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="customerTicketBox" class="card hidden">
+        <div class="row between">
+          <strong id="customerTicketTitle"></strong>
+          <button id="refreshCustomerTicketBtn" type="button" class="secondary">刷新坐席回复</button>
+        </div>
+        <p id="customerTicketStatus" class="muted"></p>
+        <p id="customerTicketReply"></p>
+      </section>
+    </section>
+
+    <aside id="shopView" class="panel">
+      <h2>店内商品</h2>
+      <div id="productList"></div>
+      <h2 id="orderTitle">我的订单</h2>
+      <div id="orderList"></div>
+    </aside>
+
+    <aside id="articleDrawer" class="panel drawer hidden">
+      <div class="row between">
+        <h3 id="articleTitle">条款原文核对</h3>
+        <button id="closeArticleBtn" type="button" class="secondary">关闭</button>
+      </div>
+      <pre id="articleBody" class="article-body"></pre>
+    </aside>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

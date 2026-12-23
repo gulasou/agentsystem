@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>智能客服 · 商家后台</title>
+  <link rel="icon" href="/static/P-01.svg">
+  <link rel="stylesheet" href="/static/admin.css">
+</head>
+<body>
+  <main id="login">
+    <section class="cover">
+      <div class="brand"><i></i>智能客服</div>
+      <h1>商家工作台</h1>
+      <p>每家店都有独立的知识库和顾客入口。</p>
+      <svg viewBox="0 0 460 322" aria-hidden="true">
+        <circle cx="317" cy="88" r="56" fill="#f1c17e"/>
+        <path fill="#89b3a1" d="M0 141Q81 69 166 141T355 130T460 90V322H0"/>
+        <path fill="#508978" d="M0 170Q74 133 198 201T460 143V322H0"/>
+        <path fill="#276958" d="M0 212Q154 280 270 203T460 213V322H0"/>
+        <g id="pine" fill="#184e43"><path d="M60 145l-28 63h12l-22 40h76l-22-40h12z"/><path d="M57 234h6v40h-6z"/></g>
+        <use href="#pine" transform="translate(323 -65) scale(1.2)"/>
+        <use href="#pine" transform="translate(312 100) scale(.65)"/>
+        <path fill="#123e36" d="M0 277Q147 221 342 261L460 234V322H0"/>
+        <path fill="#f4edd8" d="M121 151h188v118H121z"/>
+        <path fill="#b6c9af" d="M309 151h34v118h-34z"/>
+        <path fill="#184e43" d="M138 197h92v55h-92zM244 196h49v73h-49z"/>
+        <path stroke="#efd8a7" stroke-width="4" d="M184 197v55m-46-15h92"/>
+        <path fill="#e6a252" d="M143 113h181l25 49H110z"/>
+        <path fill="#fff0ca" d="M164 113h23l-11 49h-33zm45 0h23l6 49h-32zm45 0h23l22 49h-31z"/>
+        <path fill="#f3b760" d="M110 162h33v6a16.5 16.5 0 0 1-33 0zm66 0h30v6a15 15 0 0 1-30 0zm62 0h30v6a15 15 0 0 1-30 0zm61 0h50v6q-24 30-50 0z"/>
+        <path fill="#fff0ca" d="M143 162h33v6a16.5 16.5 0 0 1-33 0zm63 0h32v6a16 16 0 0 1-32 0zm62 0h31v6q-15 30-31 0z"/>
+        <circle cx="282" cy="235" r="3" fill="#f1c17e"/>
+        <path fill="#dc9956" d="M97 240h48v38H97zM149 257h34v21h-34z"/><path fill="#f3cc93" d="M116 240h10v14h-10zm46 17h8v9h-8z"/>
+      </svg>
+    </section>
+    <form id="auth">
+      <div class="auth-tabs">
+        <button id="loginTab" type="button" aria-pressed="true">商家登录</button>
+        <button id="registerTab" type="button" aria-pressed="false">注册店铺</button>
+      </div>
+      <label id="nameField" hidden>店铺名称<input id="shopName" maxlength="40" autocomplete="organization" placeholder="显示在顾客端的名称"></label>
+      <label id="userField">商家账号<input id="username" required autocomplete="username" minlength="3" maxlength="40" pattern="[A-Za-z0-9_.\-]{3,40}" placeholder="3 至 40 位字母、数字或 . _ -" title="可使用英文字母、数字、点、下划线和短横线"></label>
+      <label id="passField">密码<input id="password" type="password" required autocomplete="current-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
+      <label id="codeField" hidden>商家登录码<input id="token" type="password" autocomplete="off" placeholder="输入或粘贴原店登录码"></label>
+      <button id="enter" class="primary">进入工作台</button>
+      <button id="chooseKey" type="button" hidden>选择登录码文件</button>
+      <input id="keyFile" type="file" accept=".txt" hidden>
+      <p class="hint" id="codeHint" hidden>松屿生活原店请使用「商家登录码.txt」或已配置的坐席凭证。</p>
+      <span id="loginError" role="alert"></span>
+      <button id="legacy" type="button" class="plain">原店登录码登录</button>
+    </form>
+  </main>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="brand"><i></i><span id="brand"></span></div>
+      <nav aria-label="后台导航"></nav>
+      <footer><span id="model"></span><button id="logout">退出登录</button></footer>
+    </aside>
+    <main class="work">
+      <header><span>商家工作台</span><div class="row"><button class="plain" id="copyLink">复制顾客链接</button><a id="shopLink" target="_blank" rel="noopener">打开顾客端 ↗</a></div></header>
+      <div class="wrap">
+        <div class="row heading"><div><h1 id="title"></h1><p id="description"></p></div><div class="row" id="actions"></div></div>
+        <section class="panel">
+          <div class="row bar">
+            <div id="filters" class="row"></div>
+            <input id="search" type="search" aria-label="搜索" placeholder="搜索">
+          </div>
+          <div id="content"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <dialog id="dialog">
+    <form id="editor">
+      <div class="row"><h2 id="editTitle"></h2><button type="button" id="close" aria-label="关闭">×</button></div>
+      <div id="fields"></div>
+      <p role="alert" id="editError"></p>
+      <div class="row end"><button id="cancel" type="button">取消</button><button class="primary" id="save">保存</button></div>
+    </form>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+  <script src="/static/admin.js"></script>
+</body>
+</html>
