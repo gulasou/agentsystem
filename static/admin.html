@@ -6,12 +6,21 @@
   <title>智能客服 · 商家后台</title>
   <link rel="icon" href="/static/P-01.svg">
   <link rel="stylesheet" href="/static/admin.css">
+  <style>
+    #totals:not([hidden]) { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:18px; }
+    #totals .panel { padding:16px; font-variant-numeric:tabular-nums; }
+    #totals strong { display:block; margin-top:6px; font-size:20px; overflow-wrap:anywhere; }
+    .data .choices { display:grid; gap:4px; justify-items:end; }
+    .data .exception { color:#a43d27; background:#fff1e9; }
+    #fields p { overflow-wrap:anywhere; }
+    #actions { flex-wrap:wrap; }
+  </style>
 </head>
 <body>
   <main id="login">
     <section class="cover">
       <div class="brand"><i></i>智能客服</div>
-      <h1>商家工作台</h1>
+      <h1>松屿商家后台登录</h1>
       <p>每家店都有独立的知识库和顾客入口。</p>
       <svg viewBox="0 0 460 322" aria-hidden="true">
         <circle cx="317" cy="88" r="56" fill="#f1c17e"/>
@@ -40,15 +49,10 @@
         <button id="registerTab" type="button" aria-pressed="false">注册店铺</button>
       </div>
       <label id="nameField" hidden>店铺名称<input id="shopName" maxlength="40" autocomplete="organization" placeholder="显示在顾客端的名称"></label>
-      <label id="userField">商家账号<input id="username" required autocomplete="username" minlength="3" maxlength="40" pattern="[A-Za-z0-9_.\-]{3,40}" placeholder="3 至 40 位字母、数字或 . _ -" title="可使用英文字母、数字、点、下划线和短横线"></label>
-      <label id="passField">密码<input id="password" type="password" required autocomplete="current-password" minlength="8" maxlength="128" placeholder="至少 8 位"></label>
-      <label id="codeField" hidden>商家登录码<input id="token" type="password" autocomplete="off" placeholder="输入或粘贴原店登录码"></label>
-      <button id="enter" class="primary">进入工作台</button>
-      <button id="chooseKey" type="button" hidden>选择登录码文件</button>
-      <input id="keyFile" type="file" accept=".txt" hidden>
-      <p class="hint" id="codeHint" hidden>松屿生活原店请使用「商家登录码.txt」或已配置的坐席凭证。</p>
+      <label id="userField">商家账号<input id="username" required autocomplete="username" minlength="3" maxlength="40" pattern="[A-Za-z0-9_.\-]{3,40}" placeholder="商家账号" title="可使用英文字母、数字、点、下划线和短横线"></label>
+      <label id="passField">密码<input id="password" type="password" required autocomplete="current-password" minlength="8" maxlength="128" placeholder="登录密码"></label>
+      <button id="enter" class="primary">登录后台</button>
       <span id="loginError" role="alert"></span>
-      <button id="legacy" type="button" class="plain">原店登录码登录</button>
     </form>
   </main>
   <div id="workspace" hidden>
@@ -61,6 +65,7 @@
       <header><span>商家工作台</span><div class="row"><button class="plain" id="copyLink">复制顾客链接</button><a id="shopLink" target="_blank" rel="noopener">打开顾客端 ↗</a></div></header>
       <div class="wrap">
         <div class="row heading"><div><h1 id="title"></h1><p id="description"></p></div><div class="row" id="actions"></div></div>
+        <div id="totals" hidden></div>
         <section class="panel">
           <div class="row bar">
             <div id="filters" class="row"></div>

@@ -20,7 +20,9 @@ from starlette.exceptions import HTTPException as WebError
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+import after_sales
 import commerce
+import payments
 import customer
 import merchant
 import migration
@@ -120,7 +122,8 @@ async def store_context(request: WebRequest):
         store.customer = await run_in_threadpool(customer.require_customer, request)
     handle = merchant.current.set(store)
     try:
-        if not path.startswith(("/api/v1/", "/chat/updates", "/auth/", "/admin/api/conversations", "/admin/api/stores/")):
+        if not path.startswith(("/api/v1/", "/chat/updates", "/auth/", "/admin/api/conversations",
+                                "/admin/api/stores/", "/admin/api/reconciliation/")):
             await run_in_threadpool(lambda: refresh_store(merchant.settings()))
         yield
     finally:
@@ -140,6 +143,8 @@ app = FastAPI(title="商家智能客服（本地演示）", lifespan=lifespan, d
 
 app.include_router(customer.router)
 app.include_router(commerce.router)
+app.include_router(payments.router)
+app.include_router(after_sales.router)
 
 
 @app.middleware("http")
@@ -182,6 +187,8 @@ async def http_error(request: WebRequest, exc):
 async def validation_error(request: WebRequest, exc):
     fields = [".".join(map(str, e["loc"][1:])) for e in exc.errors()]
     code = "INVALID_ORDER_ITEMS" if request.url.path.endswith("/orders") else "VALIDATION_ERROR"
+    if request.url.path.endswith(("/ship", "/logistics", "/return-shipment")):
+        code = "INVALID_LOGISTICS_INFO"
     return JSONResponse({"error": {"code": code, "message": "请检查提交的字段", "details": {"fields": fields}}},
                         status_code=422)
 
@@ -550,6 +557,9 @@ def require_agent(role: str = Depends(get_role)):
 
 
 admin = APIRouter(prefix="/admin/api", dependencies=[Depends(require_agent)])
+admin.include_router(payments.admin)
+admin.include_router(after_sales.admin)
+admin.post("/stores/{store_id}/orders/{order_no}/ship")(commerce.ship)
 admin.put("/stores/{store_id}/products/{code}")(commerce.put_product)
 admin.put("/stores/{store_id}/orders/{order_no}/logistics")(commerce.update_logistics)
 
@@ -623,12 +633,14 @@ def edit_order(number: str, data: merchant.Shipment):
         with merchant.database() as db:
             row = db.execute("SELECT status FROM orders WHERE order_no=?", (number,)).fetchone()
         if row:
-            if row["status"] not in ("PAID", "SHIPPED"):
+            if row["status"] in ("PENDING_PAYMENT", "CANCELED"):
                 customer.fail(409, "ORDER_NOT_PAID", "未支付订单不能发货")
+            commerce.require_state(row, "PAID", "SHIPPED")
             if data.status not in ("PENDING_SHIP", "IN_TRANSIT", "DELIVERED") or not data.carrier or not data.tracking:
                 raise HTTPException(422, "请填写有效的物流状态、承运商及运单号")
-            return commerce.save_logistics(merchant.current.get().id, number, commerce.Logistics(
-                logistics_company=data.carrier, logistics_no=data.tracking, logistics_status=data.status), data.events)
+            return commerce.save_logistics(number, commerce.Logistics(
+                logistics_company=data.carrier, logistics_no=data.tracking, logistics_status=data.status,
+                event_description=data.events[0]), legacy_events=data.events)
         if number not in merchant.current.get().orders:
             raise HTTPException(404, "未找到订单")
         if data.tracking and (data.tracking in merchant.current.get().orders or any(

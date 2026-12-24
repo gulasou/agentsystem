@@ -53,7 +53,7 @@ def legacy_ticket(path):
         db.execute("INSERT INTO tickets VALUES(1,'open','旧工单','','[]','','','old-ticket','yesterday','today')")
 
 
-class PhaseOne(unittest.TestCase):
+class MallFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
@@ -150,6 +150,8 @@ class PhaseOne(unittest.TestCase):
         body = dict(name="保温杯", status="ACTIVE", stock_qty=50, price_cents=8900)
         return self.api(ADMIN + "/products/" + code, body | changes, self.admin, "PUT")
 
+
+class PhaseOne(MallFixture):
     def test_auth_01(self):
         user = USER | {"phone": "13800000003"}
         result = self.api(CUSTOMER + "/register", user, expected=201)

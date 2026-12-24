@@ -1,6 +1,9 @@
 """Store-scoped catalog and transactional checkout."""
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import os
+import re
 import secrets
 import sqlite3
 from typing import Annotated, Literal
@@ -16,6 +19,7 @@ from migration import now
 
 router = APIRouter()
 STORE = "/api/v1/stores/{store_id}"
+ADMIN = "/stores/{store_id}"
 Amount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Status = Literal["PENDING_PAYMENT", "CANCELED", "PAID", "SHIPPED", "COMPLETED", "AFTER_SALE_OPEN", "REFUNDED"]
 
@@ -102,16 +106,21 @@ def save_legacy_products(entries, create=False):
 
 def legacy_orders(store):
     with merchant.database() as db:
+        if store.agent:
+            db.execute("BEGIN IMMEDIATE")
+            expire(db, None)
         rows = db.execute("""SELECT o.*,group_concat(i.product_name_snapshot || ' × ' || i.qty,'、') AS name
                              FROM orders o LEFT JOIN order_items i USING(order_no)
                              WHERE o.store_id=? AND (? OR o.customer_id=?) GROUP BY o.order_no""",
                           (store_key(), store.agent, store.customer))
         for row in rows:
             store.orders[row["order_no"]] = {
-                "customer": row["customer_id"], "name": row["name"] or "历史订单",
+                "order_status": row["status"], "customer": row["customer_id"], "name": row["name"] or "历史订单",
                 "status": row["logistics_status"] or row["status"], "carrier": row["logistics_company"] or "",
                 "tracking": row["logistics_no"] or "", "events": json.loads(row["logistics_events_json"]),
             }
+            if store.agent and row["status"] == "PAID":
+                store.orders[row["order_no"]]["address"] = json.loads(row["address_snapshot_json"])
 
 
 def legacy_catalog(catalog):
@@ -146,6 +155,31 @@ def store_key():
     return merchant.current.get().id or "default"
 
 
+def stores():
+    with merchant.database(merchant.account_path()) as db:
+        return [merchant.Store()] + [merchant.Store(r[0], r[1]) for r in db.execute(
+            "SELECT store_id,name FROM accounts WHERE store_id<>'' ORDER BY store_id")]
+
+
+@contextmanager
+def readonly(store):
+    with closing(sqlite3.connect(store.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        yield db
+
+
+def missing_resource(table, key, value):
+    # The path may name the caller's own store while the resource ID belongs to another.
+    if merchant.current.get().agent:
+        for store in stores():
+            if store.id != merchant.current.get().id:
+                with readonly(store) as db:
+                    if db.execute(f"SELECT 1 FROM {table} WHERE {key}=?", (value,)).fetchone():
+                        fail(403, "FORBIDDEN_CROSS_STORE", "此账号无权管理该店铺")
+    raise HTTPException(404, "记录不存在")
+
+
 def detail(db, number):
     result = dict(db.execute("SELECT * FROM orders WHERE order_no=?", (number,)).fetchone())
     for key in ("legacy_device_hash", "request_payload_hash", "customer_id"):
@@ -155,7 +189,18 @@ def detail(db, number):
     result["items"] = [dict(r) for r in db.execute("SELECT * FROM order_items WHERE order_no=? ORDER BY id", (number,))]
     result["status_logs"] = [dict(r) for r in db.execute(
         "SELECT * FROM order_status_logs WHERE order_no=? ORDER BY id", (number,))]
+    add_progress(db, result)
     return result
+
+
+def add_progress(db, result):
+    number = result["order_no"]
+    sale = db.execute("""SELECT after_sale_no,type,status,merchant_reject_reason,refund_cents FROM after_sales
+                         WHERE order_no=? ORDER BY rowid DESC LIMIT 1""", (number,)).fetchone()
+    late = db.execute("""SELECT status,paid_cents FROM payment_transactions WHERE order_no=?
+                         AND status LIKE 'LATE_PAID_%' ORDER BY status,rowid DESC LIMIT 1""", (number,)).fetchone()
+    result["after_sale"] = dict(sale) if sale else None
+    result["late_payment"] = dict(late) if late else None
 
 
 def audit(db, number, previous, status, actor, user, reason, stamp):
@@ -235,20 +280,76 @@ def cancel_pending(db, number, user, reason, timeout=False):
                          (stamp, reason, stamp, number, user)).rowcount
     if not updated:
         fail(409, "INVALID_STATUS_TRANSITION", "只能取消待支付订单")
-    for item in db.execute("SELECT product_code,qty FROM order_items WHERE order_no=?", (number,)):
-        if not db.execute("""UPDATE products SET stock_qty=stock_qty+?,updated_at=?,version=version+1
-                             WHERE code=?""", (item["qty"], stamp, item["product_code"])).rowcount:
-            fail(409, "PRODUCT_UNAVAILABLE", "无法回补库存")
+    restore_inventory(db, number, stamp)
+    db.execute("UPDATE payment_intents SET status=?,updated_at=? WHERE order_no=? AND status='CREATED'",
+               ("EXPIRED" if timeout else "CANCELED", stamp, number))
     audit(db, number, "PENDING_PAYMENT", "CANCELED", "SYSTEM" if timeout else "CUSTOMER",
           "system" if timeout else user, reason, stamp)
 
 
+def restore_inventory(db, number, stamp):
+    if not db.execute("UPDATE orders SET inventory_restored=1 WHERE order_no=? AND inventory_restored=0",
+                      (number,)).rowcount:
+        return
+    for item in db.execute("SELECT product_code,qty FROM order_items WHERE order_no=?", (number,)):
+        if not db.execute("""UPDATE products SET stock_qty=stock_qty+?,updated_at=?,version=version+1
+                             WHERE code=?""", (item["qty"], stamp, item["product_code"])).rowcount:
+            fail(409, "PRODUCT_UNAVAILABLE", "无法回补库存")
+
+
+def deadline(stamp, setting):
+    return (datetime.fromisoformat(stamp) + timedelta(days=int(os.getenv(setting, "7")))).isoformat()
+
+
+def shipment_event(db, number, status, description, actor, user, stamp):
+    db.execute("""INSERT INTO order_shipment_events(order_no,logistics_company,logistics_no,event_status,
+                  description,operator_type,operator_id,occurred_at,created_at)
+                  SELECT order_no,logistics_company,logistics_no,?,?,?,?,?,? FROM orders WHERE order_no=?""",
+               (status, description, actor, user, stamp, stamp, number))
+    db.execute("""UPDATE orders SET logistics_events_json=json_insert(logistics_events_json,'$[#]',?)
+                  WHERE order_no=?""", (description, number))
+
+
+def complete(db, number, user=None):
+    stamp = now()
+    actor = "CUSTOMER" if user else "SYSTEM"
+    db.execute("""UPDATE orders SET status='COMPLETED',logistics_status='DELIVERED',completed_at=?,
+                  after_sale_deadline_at=?,updated_at=? WHERE order_no=?""",
+               (stamp, deadline(stamp, "RAG_AFTER_SALE_WINDOW_DAYS"), stamp, number))
+    shipment_event(db, number, "DELIVERED", "顾客已确认收货" if user else "系统自动确认收货",
+                   actor, user or "system", stamp)
+    audit(db, number, "SHIPPED", "COMPLETED", actor, user or "system",
+          "CONFIRM_RECEIPT" if user else "AUTO_CONFIRM_RECEIPT", stamp)
+
+
 def expire(db, user, number=None):
-    rows = db.execute("""SELECT order_no FROM orders WHERE store_id=? AND customer_id=?
-                         AND status='PENDING_PAYMENT' AND julianday(payment_deadline_at)<=julianday('now')
-                         AND (? IS NULL OR order_no=?)""", (store_key(), user, number, number)).fetchall()
+    rows = db.execute("""SELECT order_no,customer_id,status FROM orders WHERE (? IS NULL OR customer_id=?)
+                         AND (? IS NULL OR order_no=?) AND (
+                         (status='PENDING_PAYMENT' AND julianday(payment_deadline_at)<=julianday('now')) OR
+                         (status='SHIPPED' AND julianday(auto_confirm_deadline_at)<=julianday('now')))""",
+                      (user, user, number, number)).fetchall()
     for row in rows:
-        cancel_pending(db, row[0], user, "PAYMENT_TIMEOUT", True)
+        if row["status"] == "SHIPPED":
+            complete(db, row["order_no"])
+        else:
+            cancel_pending(db, row["order_no"], row["customer_id"], "PAYMENT_TIMEOUT", True)
+    return bool(rows)
+
+
+@contextmanager
+def locked_order(number, user=None):
+    with merchant.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if user:
+            check_order(db, number, user)
+        if expire(db, user, number):
+            # A rejected action must not roll back an already due timeout.
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM orders WHERE order_no=?", (number,)).fetchone()
+        if not row:
+            missing_resource("orders", "order_no", number)
+        yield db, row
 
 
 def check_order(db, number, user):
@@ -264,12 +365,17 @@ def orders(store_id: str, user: User, status: Status | None = None, page: Page =
     with merchant.database() as db:
         db.execute("BEGIN IMMEDIATE")
         expire(db, user)
-        return page.select(db, """SELECT order_no,store_id,status,currency,subtotal_cents,shipping_cents,
+        result = page.select(db, """SELECT order_no,store_id,status,currency,subtotal_cents,shipping_cents,
                            payable_cents,payment_deadline_at,created_at,canceled_reason,legacy_status,
+                           paid_amount_cents,refunded_amount_cents,auto_confirm_deadline_at,after_sale_deadline_at,
+                           paid_at,shipped_at,completed_at,refunded_at,payment_exception_flag,logistics_status,
                            (SELECT group_concat(product_name_snapshot || ' × ' || qty,'、') FROM order_items i
                             WHERE i.order_no=orders.order_no) AS name FROM orders WHERE store_id=? AND
                            customer_id=? AND (? IS NULL OR status=?)""",
                            (store_key(), user, status, status), "created_at DESC,order_no DESC")
+        for row in result["items"]:
+            add_progress(db, row)
+        return result
 
 
 @router.get(STORE + "/orders/{order_no}")
@@ -287,9 +393,7 @@ class Cancel(BaseModel):
 
 @router.post(STORE + "/orders/{order_no}/cancel")
 def cancel(store_id: str, user: User, order_no: str, body: Cancel | None = None):
-    with merchant.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        check_order(db, order_no, user)
+    with locked_order(order_no, user) as (db, _):
         cancel_pending(db, order_no, user, body.reason if body else "CUSTOMER_CANCEL")
         return detail(db, order_no)
 
@@ -307,26 +411,81 @@ def mall(user: str | None = Depends(optional_customer)):
                        for o in history]}
 
 
-class Logistics(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    logistics_company: merchant.Short
-    logistics_no: merchant.Short
+class Shipment(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    logistics_company: str
+    logistics_no: str
+    note: str = Field("", max_length=200)
+
+
+class Logistics(Shipment):
     logistics_status: Literal["PENDING_SHIP", "IN_TRANSIT", "DELIVERED"]
+    event_description: str = Field("", max_length=200)
+
+
+def validate_tracking(company, tracking):
+    if not 2 <= len(company) <= 40 or not re.fullmatch(r"[A-Za-z0-9-]{6,40}", tracking):
+        fail(422, "INVALID_LOGISTICS_INFO", "承运商需 2–40 字，运单号需 6–40 位字母、数字或连字符")
+
+
+def require_state(row, *allowed):
+    if row["status"] == "AFTER_SALE_OPEN":
+        fail(409, "ORDER_IN_AFTER_SALE", "订单售后处理中")
+    if row["status"] not in allowed:
+        fail(409, "INVALID_STATUS_TRANSITION", "订单当前状态无法执行此操作")
+
+
+def ship(store_id: str, order_no: str, body: Shipment):
+    return save_logistics(order_no, body, ship_now=True)
 
 
 def update_logistics(store_id: str, order_no: str, body: Logistics):
-    return save_logistics(store_id, order_no, body, [body.logistics_status])
+    return save_logistics(order_no, body)
 
 
-def save_logistics(store_id, order_no, body, events):
-    with merchant.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT status FROM orders WHERE store_id=? AND order_no=?", (store_id or "default", order_no)).fetchone()
-        if not row:
-            raise HTTPException(404, "订单不存在")
-        if row[0] not in ("PAID", "SHIPPED"):
+def save_logistics(order_no, body, ship_now=False, legacy_events=None):
+    with locked_order(order_no) as (db, row):
+        if row["status"] in ("PENDING_PAYMENT", "CANCELED"):
             fail(409, "ORDER_NOT_PAID", "未支付订单不能发货")
-        db.execute("""UPDATE orders SET logistics_company=?,logistics_no=?,logistics_status=?,logistics_events_json=?,updated_at=?
-                      WHERE order_no=?""", (body.logistics_company, body.logistics_no, body.logistics_status,
-                                            json.dumps(events), now(), order_no))
+        require_state(row, "PAID", "SHIPPED")
+        stamp = now()
+        if legacy_events and row["status"] == "PAID" and body.logistics_status == "IN_TRANSIT":
+            ship_now = True
+        if ship_now:
+            require_state(row, "PAID")
+            status = "IN_TRANSIT"
+            description = f"商家已发货，交付{body.logistics_company}揽收"
+            db.execute("""UPDATE orders SET status='SHIPPED',shipped_at=?,auto_confirm_deadline_at=?
+                          WHERE order_no=?""", (stamp, deadline(stamp, "RAG_AUTO_CONFIRM_RECEIPT_DAYS"), order_no))
+            audit(db, order_no, "PAID", "SHIPPED", "MERCHANT", store_key(), body.note, stamp)
+        else:
+            status = body.logistics_status
+            if (row["status"] == "PAID") != (status == "PENDING_SHIP"):
+                fail(409, "INVALID_STATUS_TRANSITION", "请先发货，发货后不能改回备货")
+            description = body.event_description or {"PENDING_SHIP": "商家备货中", "IN_TRANSIT": "运输中",
+                                                      "DELIVERED": "已送达"}[status]
+        validate_tracking(body.logistics_company, body.logistics_no)
+        db.execute("""UPDATE orders SET logistics_company=?,logistics_no=?,logistics_status=?,updated_at=?
+                      WHERE order_no=?""", (body.logistics_company, body.logistics_no, status, stamp, order_no))
+        shipment_event(db, order_no, status, description, "MERCHANT", store_key(), stamp)
+        if legacy_events:
+            db.execute("UPDATE orders SET logistics_events_json=? WHERE order_no=?", (json.dumps(legacy_events), order_no))
+        return detail(db, order_no)
+
+
+@router.get(STORE + "/orders/{order_no}/logistics")
+def logistics(store_id: str, order_no: str, user: User):
+    with locked_order(order_no, user) as (db, row):
+        result = {k: row[k] for k in ("order_no", "status", "logistics_company", "logistics_no",
+                                      "logistics_status", "shipped_at", "auto_confirm_deadline_at")}
+        result["events"] = [dict(r) for r in db.execute("""SELECT * FROM order_shipment_events
+                            WHERE order_no=? ORDER BY occurred_at DESC,id DESC""", (order_no,))]
+        return result
+
+
+@router.post(STORE + "/orders/{order_no}/confirm-receipt")
+def confirm_receipt(store_id: str, order_no: str, user: User):
+    with locked_order(order_no, user) as (db, row):
+        require_state(row, "SHIPPED")
+        complete(db, order_no, user)
         return detail(db, order_no)

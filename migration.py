@@ -95,7 +95,75 @@ def store_schema(db, store_id):
                 CHECK(operator_type IN ('CUSTOMER','MERCHANT','SYSTEM')),
             operator_id TEXT NOT NULL, reason TEXT, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS payment_intents (
+            intent_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            customer_id TEXT NOT NULL, client_request_id TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'SANDBOX',
+            amount_cents INTEGER NOT NULL CHECK(amount_cents>=0), currency TEXT NOT NULL DEFAULT 'CNY',
+            status TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            UNIQUE(store_id,customer_id,client_request_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pi_order ON payment_intents(order_no,status);
+        CREATE TABLE IF NOT EXISTS payment_transactions (
+            txn_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            intent_id TEXT REFERENCES payment_intents(intent_id), provider TEXT NOT NULL DEFAULT 'SANDBOX',
+            provider_trade_no TEXT NOT NULL UNIQUE, callback_id TEXT NOT NULL UNIQUE, callback_nonce TEXT NOT NULL,
+            callback_timestamp INTEGER NOT NULL, payload_hash TEXT NOT NULL, expected_cents INTEGER NOT NULL,
+            paid_cents INTEGER NOT NULL CHECK(paid_cents>=0), currency TEXT NOT NULL, status TEXT NOT NULL,
+            reconcile_status TEXT NOT NULL, exception_code TEXT, raw_payload_json TEXT NOT NULL,
+            paid_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ptx_order ON payment_transactions(order_no,status);
+        CREATE INDEX IF NOT EXISTS idx_ptx_reconcile ON payment_transactions(reconcile_status,created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_order_payment ON payment_transactions(order_no) WHERE status='SUCCEEDED';
+        CREATE TABLE IF NOT EXISTS order_shipment_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            logistics_company TEXT NOT NULL, logistics_no TEXT NOT NULL, event_status TEXT NOT NULL,
+            description TEXT NOT NULL, operator_type TEXT NOT NULL, operator_id TEXT NOT NULL,
+            occurred_at TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ship_events_order ON order_shipment_events(order_no,occurred_at DESC);
+        CREATE TABLE IF NOT EXISTS after_sales (
+            after_sale_no TEXT PRIMARY KEY, store_id TEXT NOT NULL, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            customer_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+            refund_cents INTEGER NOT NULL CHECK(refund_cents>0), reason_code TEXT NOT NULL,
+            reason_text TEXT NOT NULL DEFAULT '', evidence_urls_json TEXT NOT NULL DEFAULT '[]',
+            merchant_reject_reason TEXT, return_address_json TEXT, return_logistics_company TEXT,
+            return_logistics_no TEXT, return_shipped_at TEXT, return_received_at TEXT, refunded_at TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_after_sales_one_active ON after_sales(order_no)
+            WHERE status IN ('REQUESTED','AWAITING_RETURN_SHIPMENT','RETURN_IN_TRANSIT',
+                             'RETURN_RECEIVED','REFUNDING','REFUND_FAILED');
+        CREATE TABLE IF NOT EXISTS after_sale_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, after_sale_no TEXT NOT NULL REFERENCES after_sales(after_sale_no),
+            from_status TEXT, to_status TEXT NOT NULL, operator_type TEXT NOT NULL, operator_id TEXT NOT NULL,
+            note TEXT, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS refund_transactions (
+            refund_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, order_no TEXT NOT NULL REFERENCES orders(order_no),
+            after_sale_no TEXT REFERENCES after_sales(after_sale_no),
+            payment_txn_id TEXT NOT NULL REFERENCES payment_transactions(txn_id),
+            trigger_source TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, provider_refund_no TEXT UNIQUE,
+            refund_cents INTEGER NOT NULL CHECK(refund_cents>0), currency TEXT NOT NULL DEFAULT 'CNY',
+            status TEXT NOT NULL, failure_reason TEXT, attempt_count INTEGER NOT NULL DEFAULT 1,
+            refunded_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rtx_order ON refund_transactions(order_no,status);
+        CREATE INDEX IF NOT EXISTS idx_rtx_payment ON refund_transactions(payment_txn_id,status);
     """)
+    columns = {r["name"] for r in db.execute("PRAGMA table_info(orders)")}
+    for name, definition in {
+        "paid_amount_cents": "INTEGER NOT NULL DEFAULT 0 CHECK(paid_amount_cents>=0)",
+        "refunded_amount_cents": "INTEGER NOT NULL DEFAULT 0 CHECK(refunded_amount_cents>=0)",
+        "auto_confirm_deadline_at": "TEXT", "after_sale_deadline_at": "TEXT",
+        "refunded_at": "TEXT", "pre_after_sale_status": "TEXT",
+        "inventory_restored": "INTEGER NOT NULL DEFAULT 0", "payment_exception_flag": "INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in columns:
+            db.execute(f"ALTER TABLE orders ADD COLUMN {name} {definition}")
+    if "inventory_restored" not in columns:
+        db.execute("""UPDATE orders SET inventory_restored=1 WHERE status='CANCELED'
+                      AND canceled_reason IS NOT 'LEGACY_DEMO'""")
     catalog = {} if store_id else shop.BASE_PRODUCTS.copy()
     for row in db.execute("SELECT * FROM settings WHERE category IN ('product','products') ORDER BY category"):
         catalog[row["code"]] = json.loads(row["data"])

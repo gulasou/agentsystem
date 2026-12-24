@@ -2,7 +2,9 @@ const $ = id => document.getElementById(id);
 const pages = {
   products: ["商品管理", "维护售价和商品参数，上架后顾客即可咨询。", "M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M8 4l9 5"],
   articles: ["店铺知识库", "公开条款和常见问题供顾客查询，内部手册仅供坐席查看。", "M12 6Q6 3 2 5v15q4-2 10 1 6-3 10-1V5q-4-2-10 1v15"],
-  orders: ["物流管理", "更新模拟订单的物流轨迹，或切换到商家物流接口。", "M2 17V5h12v12H8m6-10h5l3 5v5h-2m-4 0h-2 M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M20 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"],
+  orders: ["发货与物流", "待发货订单填写承运商和运单号，发货后可追加物流节点。", "M2 17V5h12v12H8m6-10h5l3 5v5h-2m-4 0h-2 M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M20 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"],
+  sales: ["售后管理", "审核顾客申请，跟进退货签收和退款结果。", "M4 6h13a4 4 0 0 1 4 4v5a4 4 0 0 1-4 4H7 M9 1 4 6l5 5"],
+  ledger: ["资金对账", "核对支付、订单与退款，处理订单取消后收到的款项。", "M3 4h18v16H3z M3 10h18 M8 15h8"],
   conversations: ["会话接待", "接管后暂停自动回复，顾客可在原聊天窗口继续沟通。", "M3 4h18v14H10l-6 4v-4H3z M7 9h10 M7 13h6"],
   tickets: ["人工工单", "查看顾客提交的问题与联系方式，回复后可继续跟进或完结。", "M5 3h14v18l-3-2-4 2-4-2-3 2z M9 8h6 M9 12h5"],
 };
@@ -50,7 +52,7 @@ async function request(path, method = "GET", body) {
   if (!response.ok) {
     if (response.status === 401 && !$("workspace").hidden) clearLogin();
     const detail = Array.isArray(data.detail) ? "请检查必填字段、编号和资料格式。" : data.detail;
-    throw new Error(detail || "请求失败，请稍后重试");
+    throw new Error(data.error?.message || detail || "请求失败，请稍后重试");
   }
   return data;
 }
@@ -70,21 +72,14 @@ async function logout() {
 
 function setMode(mode) {
   authMode = mode;
-  const legacy = mode === "legacy";
   const register = mode === "register";
   $("loginTab").setAttribute("aria-pressed", String(!register));
   $("registerTab").setAttribute("aria-pressed", String(register));
   $("nameField").hidden = !register;
   $("shopName").required = register;
-  $("userField").hidden = $("passField").hidden = legacy;
-  $("password").required = $("username").required = !legacy;
   $("password").autocomplete = register ? "new-password" : "current-password";
-  $("password").value = $("token").value = "";
-  $("username").disabled = $("password").disabled = legacy;
-  $("codeField").hidden = $("codeHint").hidden = $("chooseKey").hidden = !legacy;
-  $("token").required = legacy;
-  $("enter").textContent = register ? "注册并进入工作台" : "进入工作台";
-  $("legacy").textContent = legacy ? "使用商家账号登录" : "原店登录码登录";
+  $("password").value = "";
+  $("enter").textContent = register ? "注册并进入工作台" : "登录后台";
   $("loginError").textContent = "";
 }
 
@@ -94,13 +89,9 @@ async function login(resume = false) {
   try {
     if (!resume) {
       token = "";
-      if (authMode === "legacy") {
-        token = $("token").value.trim();
-      } else {
-        const data = {username:$("username").value.trim(), password:$("password").value};
-        if (authMode === "register") data.name = $("shopName").value.trim();
-        token = (await request("/auth/"+authMode,"POST",data)).token;
-      }
+      const data = {username:$("username").value.trim(), password:$("password").value};
+      if (authMode === "register") data.name = $("shopName").value.trim();
+      token = (await request(authMode === "register" ? "/auth/register" : "/auth/login","POST",data)).token;
     }
     store = await request(api + "store");
     sessionStorage.setItem("merchant",token);
@@ -127,7 +118,6 @@ $("auth").onsubmit = e => {
 };
 $("loginTab").onclick = () => setMode("login");
 $("registerTab").onclick = () => setMode("register");
-$("legacy").onclick = () => setMode(authMode === "legacy" ? "login" : "legacy");
 $("copyLink").onclick = async () => {
   try {
     await navigator.clipboard.writeText($("shopLink").href);
@@ -135,15 +125,6 @@ $("copyLink").onclick = async () => {
   } catch {
     window.prompt("复制本店顾客链接", $("shopLink").href);
   }
-};
-$("chooseKey").onclick = () => $("keyFile").click();
-$("keyFile").onchange = async e => {
-  const file = e.target.files[0];
-  if (!file) return;
-  e.target.value = "";
-  if (file.size > 512) return $("loginError").textContent = "请选择商家登录码文件。";
-  $("token").value = (await file.text()).trim();
-  await login();
 };
 $("logout").onclick = logout;
 for (const [id,[title,,path]] of Object.entries(pages)) {
@@ -162,11 +143,12 @@ async function navigate(id) {
   selected = null;
   filter = "全部";
   $("search").value = "";
-  $("search").placeholder = "搜索" + ({products:"商品名称或编号",articles:"条款标题或正文",orders:"订单号或运单号",conversations:"会话号或最近消息",tickets:"工单号或客户问题"})[page];
+  $("search").placeholder = "搜索" + ({products:"商品名称或编号",articles:"条款标题或正文",orders:"订单号或运单号",sales:"订单号或售后单号",ledger:"订单号或交易号",conversations:"会话号或最近消息",tickets:"工单号或客户问题"})[page];
   for (const el of document.querySelectorAll("nav button")) el.classList.toggle("active", el.dataset.page === page);
   $("title").textContent = pages[page][0];
   $("description").textContent = pages[page][1];
   $("content").replaceChildren();
+  $("totals").hidden = true;
   $("filters").replaceChildren();
   $("actions").replaceChildren();
   await refresh();
@@ -174,6 +156,7 @@ async function navigate(id) {
 
 async function refresh(background = false) {
   const here = page;
+  if (here === "sales" || here === "ledger") return refreshTrade(here);
   const list = here === "tickets" || here === "conversations";
   const data = await request(here === "tickets" ? "/tickets" : api + (list ? here : "store"));
   if (here !== page) return;
@@ -192,7 +175,7 @@ async function refresh(background = false) {
     if (page === "products") actions.append(btn("批量导入", importProducts),btn("＋ 新增商品", () => product(), "primary"));
     if (page === "articles") actions.append(btn("＋ 新增条款", () => article(), "primary"));
     if (page === "orders" && !data.id) actions.append(btn("查询来源 · " + (data.remote ? "商家接口" : "本地订单"), logistics));
-    if (page === "orders" && data.id) $("description").textContent = "仅显示当前店铺的订单，本店暂未绑定物流接口。";
+    if (page === "orders") actions.append(btn("刷新", refresh));
   }
   render();
 }
@@ -202,7 +185,9 @@ function tag(row) {
   if (page === "articles") return row.active === false ? "已停用" : row.visibility === "public" ? "公开" : "内部";
   if (page === "tickets") return statusNames[row.status];
   if (page === "conversations") return row.human ? "人工接待" : "自动接待";
-  return row.status;
+  if (page === "sales" && row.status === "CANCELED") return "已撤回";
+  if (page === "ledger") return row.payment_status === "FAILED" ? "支付失败" : issues[row.exception_code] || states[row.reconcile_status];
+  return states[row.order_status || row.status] || row.status;
 }
 
 function matches(r) {
@@ -226,10 +211,11 @@ function render() {
     return;
   }
   if (page === "tickets" || page === "conversations") return inbox(visible);
+  if (page === "sales" || page === "ledger") return tradeRows(visible);
   const headers = {
     products:["商品","售价","商品别名","状态","操作"],
     articles:["条款名称","内容摘要","资料来源","可见范围","操作"],
-    orders:["订单号","商品","运单号","物流状态","操作"]
+    orders:["订单号","商品","运单号","订单状态","操作"]
   }[page];
   content.replaceChildren(group("data head",...headers.map(h => node("div",h))));
   for (const r of visible) {
@@ -251,7 +237,10 @@ function render() {
       name = group("",node("strong",r.id),node("span",r.carrier || "未揽收","small"));
       a = r.name || store.products[r.product].name;
       b = r.tracking || "—";
-      controls.append(btn("更新物流",() => order(r),"plain"));
+      if (!r.order_status) controls.append(btn("更新物流",() => order(r),"plain"));
+      if (["PAID","SHIPPED"].includes(r.order_status)) {
+        controls.append(btn(r.order_status === "PAID" ? "填写发货" : "追加节点", () => shipment(r),"plain"));
+      }
     }
     if (page !== "orders") {
       const verb = page === "products" ? (r.active === false ? "上架" : "下架") : (r.active === false ? "启用" : "停用");
@@ -466,4 +455,130 @@ setInterval(async () => {
     notice(err.message);
   }
 }, 5000);
+
+const states = {
+  PENDING_PAYMENT:"待支付", CANCELED:"已取消", PAID:"待发货", SHIPPED:"已发货", COMPLETED:"已完成",
+  AFTER_SALE_OPEN:"售后中", REQUESTED:"待审核", AWAITING_RETURN_SHIPMENT:"待寄回",
+  RETURN_IN_TRANSIT:"退货在途", REFUND_FAILED:"退款失败", REFUNDED:"已退款", REJECTED:"已驳回",
+  MATCHED:"已核对", RESOLVED_REFUNDED:"已退回", EXCEPTION:"待核查", FAILED:"支付失败", SUCCEEDED:"支付成功"
+};
+const issues = {LATE_PAYMENT_ON_CANCELED_ORDER:"迟到支付待退回", PAYMENT_AMOUNT_MISMATCH:"金额不符挂账",
+  REFUND_FAILED:"退款失败", ORDER_PAYMENT_MISMATCH:"订单金额不符", ORDER_PAYMENT_MISSING:"缺少支付流水"};
+const reasons = {BUYER_MIND_CHANGED:"不想要了 / 拍错了", DAMAGED:"商品破损或质量问题",
+  WRONG_ITEM:"发错货 / 漏发", NOT_SHIPPED_TIMEOUT:"长时间未发货", OTHER:"其他原因"};
+const shopApi = () => api + "stores/" + (store.id || "default") + "/";
+const money = cents => "¥" + (cents / 100).toFixed(2);
+
+function shipment(r) {
+  const ship = r.order_status === "PAID";
+  const fields = [field("承运商","logistics_company",r.carrier), field("运单号","logistics_no",r.tracking)];
+  if (ship) {
+    const a = r.address;
+    if (a) fields.unshift(node("p",[a.recipient_name,a.recipient_phone,a.province,a.city,a.district,a.detail_address].join(" ")));
+    fields.push(field("发货备注（选填）","note","","text",false));
+  } else {
+    const select = node("select");
+    select.name = "logistics_status";
+    select.add(new Option("运输中","IN_TRANSIT"));
+    select.add(new Option("已送达","DELIVERED"));
+    select.value = r.status;
+    fields.push(select,field("物流节点","event_description"));
+  }
+  modal((ship ? "填写发货" : "追加节点") + " · " + r.id,fields,
+    v => request(shopApi()+"orders/"+r.id+(ship ? "/ship" : "/logistics"),ship ? "POST" : "PUT",v),
+    ship ? "确认发货" : "添加节点");
+}
+
+async function refreshTrade(here) {
+  const ledger = here === "ledger";
+  const path = shopApi() + (ledger ? "reconciliation/items" : "after-sales");
+  const records = [];
+  for (let index = 1; ; index++) {
+    const result = await request(path + "?page_size=50&page=" + index);
+    if (page !== here) return;
+    records.push(...result.items);
+    if (!result.has_more) break;
+  }
+  const totals = ledger && await request(shopApi()+"reconciliation/summary");
+  if (page !== here) return;
+  rows = records;
+  $("actions").replaceChildren(btn("刷新",refresh));
+  if (ledger) {
+    $("totals").hidden = false;
+    $("totals").replaceChildren(...[
+      ["实收支付流水",money(totals.total_paid_cents)],["有效订单实付",money(totals.valid_orders_paid_cents)],
+      ["累计成功退款",money(totals.total_refunded_cents)],["净收款",money(totals.net_received_cents)],
+      ["异常挂账笔数",totals.exception_count + " 笔"]
+    ].map(([label,value]) => group("panel",node("span",label,"small"),node("strong",value))));
+    $("description").textContent = totals.is_balanced ? "本店账目已核对，暂无未处理异常。" :
+      "本店待核查金额 " + money(totals.exception_amount_cents) + "，请查看下方异常流水。";
+    if (!store.id) $("actions").append(btn("跨店汇总",systemSummary));
+  }
+  render();
+}
+
+async function systemSummary() {
+  const result = await request(api+"reconciliation/system-summary");
+  const entries = [ {...result,name:"全部店铺"}, ...result.stores ];
+  modal("跨店汇总",entries.map(r => group("",node("strong",r.name),
+    node("p","实收 "+money(r.total_paid_cents)+" · 订单 "+money(r.valid_orders_paid_cents)+
+      " · 退款 "+money(r.total_refunded_cents)+" · 异常 "+r.exception_count+" 笔"))), () => ({}), "关闭");
+}
+
+function tradeRows(items) {
+  const ledger = page === "ledger";
+  const headers = ledger ? ["订单 / 支付交易号","订单状态","实收 / 退款","核对结果","处理"] :
+    ["订单 / 售后单号","售后原因","申请退款","售后状态","处理"];
+  const content = $("content");
+  content.replaceChildren(group("data head",...headers.map(h => node("div",h))));
+  for (const r of items) {
+    const controls = group("choices");
+    const name = group("",node("strong",r.order_no),node("span",r.provider_trade_no || r.after_sale_no || "—","small"));
+    if (ledger && r.payment_status === "LATE_PAID_PENDING_REFUND" && r.refund_id) {
+      controls.append(btn("执行原路退回",() => modal("执行原路退回",[
+        node("p","确认将订单 "+r.order_no+" 的迟到款 "+money(r.refund_cents)+" 原路退回？订单将保持取消。")
+      ],() => request(shopApi()+"reconciliation/refunds/"+r.refund_id+"/execute","POST",{}),"确认退回"),"plain"));
+    } else if (!ledger) {
+      const action = {REQUESTED:"审核申请",RETURN_IN_TRANSIT:"签收退款",REFUND_FAILED:"重试退款"}[r.status];
+      controls.append(btn(action || "查看详情", () => saleDialog(r), "plain"));
+      if (["REQUESTED","RETURN_IN_TRANSIT"].includes(r.status)) controls.append(btn("驳回",() => saleDialog(r,true),"plain"));
+    }
+    const info = ledger ? states[r.order_status] : (r.type === "REFUND_ONLY" ? "仅退款" : "退货退款");
+    const amount = ledger ? (r.currency === "CNY" ? money(r.paid_cents) : r.currency+" "+(r.paid_cents/100).toFixed(2)) : money(r.refund_cents);
+    const sub = ledger ? (r.refund_status === "SUCCEEDED" ? "已退 "+money(r.refund_cents) : "") : reasons[r.reason_code];
+    content.append(group("data",name,group("",node("span",info),node("span",sub,"small")),node("div",amount),
+      group("",node("span",tag(r),"status"+(r.reconcile_status === "EXCEPTION" ? " exception" : ""))), controls));
+  }
+}
+
+function saleDialog(r, reject=false) {
+  const receive = r.status === "RETURN_IN_TRANSIT";
+  const retry = r.status === "REFUND_FAILED";
+  const address = r.status === "REQUESTED" && r.type === "RETURN_REFUND";
+  const action = retry ? "retry-refund" : receive ? "confirm-return" : "review";
+  const fields = [node("p","订单 "+r.order_no+" · "+money(r.refund_cents)),
+    node("p",reasons[r.reason_code]+" "+r.reason_text)];
+  for (const url of r.evidence_urls) {
+    const link = node("a","查看凭证");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    fields.push(link);
+  }
+  if (r.return_address) {
+    const a = r.return_address;
+    fields.push(node("p","退货地址 · "+[a.recipient_name,a.recipient_phone,a.detail_address].join(" ")));
+  }
+  if (r.return_logistics_no) fields.push(node("p",r.return_logistics_company+" · "+r.return_logistics_no));
+  if (r.merchant_reject_reason) fields.push(node("p","驳回理由 · "+r.merchant_reject_reason));
+  if (!receive && !retry && r.status !== "REQUESTED") return modal("售后详情",fields,() => ({}),"关闭");
+  const title = reject ? "驳回申请" : retry ? "重试退款" : receive ? "确认签收并退款" : address ? "同意退货" : "同意退款";
+  if (reject) fields.push(field("驳回理由（2–200 字）","reject_reason","","textarea"));
+  else if (address) fields.push(field("退货收件人","recipient_name"),field("联系电话","recipient_phone","", "tel"),
+    field("退货详细地址","detail_address"));
+  else fields.push(node("p",r.type === "REFUND_ONLY" ? "退款成功后将回补库存。" : "退货退款不会自动回补库存，请验货后手动处理。"));
+  modal(title,fields,v => request(shopApi()+"after-sales/"+r.after_sale_no+"/"+action,"POST",
+    retry ? {} : reject ? {decision:"REJECT",...v} : {decision:"APPROVE",return_address:address ? v : undefined}),title);
+}
+
 if (token) login(true);
