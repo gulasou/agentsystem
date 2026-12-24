@@ -224,7 +224,7 @@ public class MallTest {
             assertNotNull(find(a.root, "浙江省 杭州市 西湖区 松屿路 12 号"));
             assertNull(find(a.root, "查看物流"));
             assertNotNull(find(a.root, "问客服"));
-            assertNotNull(find(a.root, "去支付（即将开放）"));
+            assertNotNull(find(a.root, "立即支付"));
             screenshot(a.root, "pending");
             assertTrue(a.timer.getText().toString().matches("剩余支付时间  (30:00|29:[0-5][0-9])"));
             click(a.root, "取消订单");
@@ -614,6 +614,378 @@ public class MallTest {
             assertFalse(a.prefs.contains(key));
             assertNull(a.ticketId);
             assertTrue(a.messages.isEmpty());
+        }
+    }
+
+    @Test public void acUi2_01_orderDetailMatrixAndFusionRules() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            // 1. PENDING_PAYMENT
+            a.order = Phase2TestSupport.sampleOrder("SY202612240001", "PENDING_PAYMENT");
+            a.show(ORDER);
+            assertNotNull(find(a.root, "待支付"));
+            assertNotNull(find(a.root, "取消订单"));
+            assertEquals(RED, ((TextView) find(a.root, "取消订单")).getCurrentTextColor());
+            assertNotNull(find(a.root, "问客服"));
+            assertNotNull(find(a.root, "立即支付"));
+            assertNull(find(a.root, "查看物流"));
+            assertNull(find(a.root, "确认收货"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_pending");
+
+            // 2. CANCELED (normal)
+            a.order = Phase2TestSupport.sampleOrder("SY202612240002", "CANCELED").put("canceled_reason", "CUSTOMER_CANCEL");
+            a.show(ORDER);
+            assertNotNull(find(a.root, "已取消"));
+            assertNotNull(find(a.root, "联系客服"));
+            assertNotNull(find(a.root, "重新逛逛"));
+            assertNull(find(a.root, "立即支付"));
+            assertNull(find(a.root, "去支付"));
+            assertNull(find(a.root, "查看物流"));
+
+            // 3. CANCELED + late_payment (PENDING_REFUND & REFUNDED)
+            a.order = Phase2TestSupport.sampleOrder("SY202612240003", "CANCELED")
+                    .put("canceled_reason", "PAYMENT_TIMEOUT")
+                    .put("late_payment", json("status", "LATE_PAID_PENDING_REFUND", "paid_cents", 8900));
+            a.show(ORDER);
+            assertTrue(Phase2TestSupport.containsText(a.root, "迟到支付待退回"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "待退款"));
+            assertNotNull(find(a.root, "联系客服"));
+            assertNull(find(a.root, "立即支付"));
+            assertNull(find(a.root, "去支付"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_late_payment");
+
+            a.order.put("late_payment", json("status", "LATE_PAID_REFUNDED", "paid_cents", 8900));
+            a.show(ORDER);
+            assertTrue(Phase2TestSupport.containsText(a.root, "迟到支付已退回"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "已退回"));
+            assertNull(find(a.root, "立即支付"));
+
+            // 4. PAID + Fusion Rule #3 (locked REFUND_ONLY, readonly amount no EditText)
+            a.order = Phase2TestSupport.sampleOrder("SY202612240004", "PAID").put("paid_at", Instant.now().toString());
+            a.show(ORDER);
+            assertNotNull(find(a.root, "待发货"));
+            assertNotNull(find(a.root, "申请退款"));
+            assertNull(find(a.root, "查看物流"));
+            assertNull(find(a.root, "确认收货"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_paid");
+            click(a.root, "申请退款");
+            assertEquals(AfterSaleScreens.AFTER_SALE_APPLY, a.screen);
+            assertEquals("REFUND_ONLY", a.p2.applyType);
+            assertTrue(Phase2TestSupport.containsText(a.root, "申请仅退款（已锁定）"));
+            assertFalse(Phase2TestSupport.hasEditTextContaining(a.root, "89"));
+        }
+    }
+
+    @Test public void acUi2_01b_orderDetailShippedCompletedAfterSaleRefunded() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            // 5. SHIPPED
+            a.order = Phase2TestSupport.sampleOrder("SY202612240005", "SHIPPED")
+                    .put("logistics_company", "顺丰速运").put("logistics_no", "SF-2026122401")
+                    .put("auto_confirm_deadline_at", Instant.now().plusSeconds(86400 * 5).toString());
+            a.show(ORDER);
+            assertNotNull(find(a.root, "已发货"));
+            assertNotNull(find(a.root, "申请退货退款"));
+            assertNotNull(find(a.root, "查看物流"));
+            assertNotNull(find(a.root, "确认收货"));
+            assertNull(find(a.root, "取消订单"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_shipped");
+
+            // 6. COMPLETED (within 7d window -> shows 申请退货退款 & locks RETURN_REFUND)
+            a.order = Phase2TestSupport.sampleOrder("SY202612240006", "COMPLETED")
+                    .put("after_sale_deadline_at", Instant.now().plusSeconds(86400 * 5).toString());
+            a.show(ORDER);
+            assertNotNull(find(a.root, "已完成"));
+            assertNotNull(find(a.root, "查看物流"));
+            assertNotNull(find(a.root, "申请退货退款"));
+            assertNull(find(a.root, "确认收货"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_completed");
+            click(a.root, "申请退货退款");
+            assertEquals("RETURN_REFUND", a.p2.applyType);
+            assertFalse(Phase2TestSupport.hasEditTextContaining(a.root, "69"));
+
+            // 7. COMPLETED (expired > 7d window -> MUST hide 申请退货退款)
+            a.order.put("after_sale_deadline_at", Instant.now().minusSeconds(3600).toString());
+            a.show(ORDER);
+            assertTrue(Phase2TestSupport.containsText(a.root, "已过 7 天售后申请期"));
+            assertNull(find(a.root, "申请退货退款"));
+            assertNotNull(find(a.root, "查看物流"));
+
+            // 8-12. AFTER_SALE_OPEN sub-states
+            a.order = Phase2TestSupport.sampleOrder("SY202612240008", "AFTER_SALE_OPEN")
+                    .put("after_sale", json("after_sale_no", "AS001", "type", "RETURN_REFUND", "status", "REQUESTED", "refund_cents", 8900));
+            a.show(ORDER);
+            assertNotNull(find(a.root, "撤回申请"));
+            assertNotNull(find(a.root, "查看售后进度"));
+            assertNull(find(a.root, "确认收货"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_after_sale");
+
+            a.order.put("after_sale", json("after_sale_no", "AS001", "type", "RETURN_REFUND", "status", "AWAITING_RETURN_SHIPMENT", "refund_cents", 8900));
+            a.show(ORDER);
+            assertNotNull(find(a.root, "待寄回"));
+            assertNotNull(find(a.root, "撤回申请"));
+            assertNotNull(find(a.root, "填写退货单号"));
+
+            for (String[] sub : new String[][]{
+                    {"RETURN_IN_TRANSIT", "退货寄回中"}, {"REFUNDING", "退款处理中"}, {"REFUND_FAILED", "退款待重试"}}) {
+                a.order.put("after_sale", json("after_sale_no", "AS001", "type", "RETURN_REFUND", "status", sub[0], "refund_cents", 8900));
+                a.show(ORDER);
+                assertNotNull(find(a.root, sub[1]));
+                assertNull(find(a.root, "撤回申请"));
+                assertNull(find(a.root, "确认收货"));
+                assertNotNull(find(a.root, "查看售后进度"));
+            }
+
+            // 13. REFUNDED
+            a.order = Phase2TestSupport.sampleOrder("SY202612240013", "REFUNDED")
+                    .put("refunded_amount_cents", 8900).put("refunded_at", Instant.now().toString())
+                    .put("after_sale", json("after_sale_no", "AS001", "type", "REFUND_ONLY", "status", "REFUNDED", "refund_cents", 8900));
+            a.show(ORDER);
+            assertNotNull(find(a.root, "已退款"));
+            assertNotNull(find(a.root, "查看退款详情"));
+            assertNull(find(a.root, "立即支付"));
+            assertNull(find(a.root, "申请退货退款"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_order_refunded");
+        }
+    }
+
+    private static void checkoutP2(MainActivity a, String phone) throws Exception {
+        await(() -> !a.loading);
+        assertFalse(a.offline);
+        click(a.root, "加入购物车 林间帆布包");
+        click(a.root, "购物车 1");
+        click(a.root, "去结算");
+        account(a, phone, true);
+        assertEquals(CHECKOUT, a.screen);
+        click(a.root, "选择收货地址");
+        await(() -> !a.reading);
+        click(a.root, "新增收货地址");
+        type(a.root, "收货人", "林知夏");
+        type(a.root, "手机号", phone);
+        type(a.root, "省份", "浙江省");
+        type(a.root, "城市", "杭州市");
+        type(a.root, "区县", "西湖区");
+        type(a.root, "详细地址", "松屿路 12 号");
+        click(a.root, "保存地址");
+        await(() -> !a.busy && !a.reading);
+        assertEquals(CHECKOUT, a.screen);
+    }
+
+    @Test public void acUi2_02_sandboxCashierPayRetryAndSuccess() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkoutP2(a, "13800000021");
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
+            click(a.root, "立即支付");
+            assertEquals(CashierScreens.CASHIER, a.screen);
+            assertNotNull(find(a.root, "沙箱演示"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_cashier");
+
+            // Simulate payment failure first -> then retry MUST use a new client_request_id
+            click(a.root, "沙箱模拟失败通道");
+            click(a.root, "确认支付 ¥69.00");
+            String firstReqId = a.p2.lastPayRequestId;
+            await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
+            assertEquals("FAILED", a.p2.payOutcome);
+            assertNotNull(find(a.root, "支付未完成"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_pay_failed");
+
+            // Retry payment -> succeed
+            click(a.root, "重新支付");
+            assertEquals(CashierScreens.CASHIER, a.screen);
+            click(a.root, "确认支付 ¥69.00");
+            String secondReqId = a.p2.lastPayRequestId;
+            assertNotEquals("失败后重付必须使用新的 client_request_id", firstReqId, secondReqId);
+            await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
+            assertEquals("SUCCEEDED", a.p2.payOutcome);
+            assertNotNull(find(a.root, "支付成功"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_pay_success");
+
+            // Navigate to order detail and confirm PAID state
+            click(a.root, "查看订单详情");
+            await(() -> !a.reading && ORDER.equals(a.screen) && "PAID".equals(a.order.optString("status")));
+            assertNotNull(find(a.root, "待发货"));
+            assertNotNull(find(a.root, "申请退款"));
+        }
+    }
+
+    @Test public void acUi2_03_logisticsCopyAndConfirmReceipt() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkoutP2(a, "13800000022");
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
+            String orderNo = a.order.getString("order_no");
+            click(a.root, "立即支付");
+            click(a.root, "确认支付 ¥69.00");
+            await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
+            click(a.root, "查看订单详情");
+            await(() -> !a.reading && "PAID".equals(a.order.optString("status")));
+
+            String adminToken = Phase2TestSupport.adminLogin();
+            Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/orders/" + orderNo + "/ship",
+                    json("logistics_company", "顺丰速运", "logistics_no", "SF-2026122401"), adminToken);
+            Phase2TestSupport.adminCall("PUT", "/admin/api/stores/default/orders/" + orderNo + "/logistics",
+                    json("logistics_company", "顺丰速运", "logistics_no", "SF-2026122401",
+                            "logistics_status", "IN_TRANSIT", "event_description", "杭州转运中心已发往目的地"), adminToken);
+
+            a.loadOrder(orderNo);
+            await(() -> !a.reading && "SHIPPED".equals(a.order.optString("status")));
+            click(a.root, "查看物流");
+            await(() -> !a.reading && LogisticsScreen.LOGISTICS.equals(a.screen));
+            assertNotNull(find(a.root, "顺丰速运"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "SF-2026122401"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "杭州转运中心已发往目的地"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_logistics");
+            click(a.root, "复制单号");
+            var clip = a.getSystemService(android.content.ClipboardManager.class).getPrimaryClip();
+            assertEquals("SF-2026122401", clip.getItemAt(0).getText().toString());
+
+            a.onBackPressed();
+            await(() -> !a.reading && ORDER.equals(a.screen));
+            click(a.root, "确认收货");
+            assertEquals("确认已收到商品？", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
+            positive();
+            await(() -> !a.busy && !a.reading && "COMPLETED".equals(a.order.optString("status")));
+            assertNotNull(find(a.root, "已完成"));
+            assertNotNull(find(a.root, "申请退货退款"));
+        }
+    }
+
+    @Test public void acUi2_04_afterSaleRefundOnlyAndReturnRefund() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            String adminToken = Phase2TestSupport.adminLogin();
+            // Part A: PAID -> REFUND_ONLY -> cancel -> re-apply -> approve -> REFUNDED
+            checkoutP2(a, "13800000023");
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
+            String order1 = a.order.getString("order_no");
+            click(a.root, "立即支付");
+            click(a.root, "确认支付 ¥69.00");
+            await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
+            click(a.root, "查看订单详情");
+            await(() -> !a.reading && "PAID".equals(a.order.optString("status")));
+
+            click(a.root, "申请退款");
+            assertEquals("REFUND_ONLY", a.p2.applyType);
+            assertFalse(Phase2TestSupport.hasEditTextContaining(a.root, "69"));
+            click(a.root, "不想要了 / 拍错了");
+            click(a.root, "提交售后申请");
+            await(() -> !a.busy && AfterSaleScreens.AFTER_SALE_DETAIL.equals(a.screen));
+            assertEquals("REQUESTED", a.p2.afterSale.getString("status"));
+            click(a.root, "撤回申请");
+            positive();
+            await(() -> !a.busy && !a.reading && ORDER.equals(a.screen) && "PAID".equals(a.order.optString("status")));
+
+            // Part B: SHIPPED -> RETURN_REFUND -> approve with return address -> fill return shipment -> confirm return -> REFUNDED
+            Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/orders/" + order1 + "/ship",
+                    json("logistics_company", "顺丰速运", "logistics_no", "SF-2026122402"), adminToken);
+            a.loadOrder(order1);
+            await(() -> !a.reading && "SHIPPED".equals(a.order.optString("status")));
+            click(a.root, "申请退货退款");
+            assertEquals("RETURN_REFUND", a.p2.applyType);
+            assertFalse(Phase2TestSupport.hasEditTextContaining(a.root, "69"));
+            click(a.root, "商品破损或质量问题");
+            type(a.root, "补充说明", "外包装轻微压痕");
+            Phase2TestSupport.screenshotP2(a.root, "p2_after_sale_apply");
+            click(a.root, "提交售后申请");
+            await(() -> !a.busy && AfterSaleScreens.AFTER_SALE_DETAIL.equals(a.screen));
+            String saleNo = a.p2.afterSale.getString("after_sale_no");
+
+            Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/after-sales/" + saleNo + "/review",
+                    json("decision", "APPROVE", "return_address", json("recipient_name", "松屿售后仓",
+                            "recipient_phone", "13800009999", "detail_address", "浙江省杭州市西湖区松屿退货仓 8 号")), adminToken);
+            AfterSaleScreens.openDetail(a, saleNo, false);
+            await(() -> !a.reading && "AWAITING_RETURN_SHIPMENT".equals(a.p2.afterSale.optString("status")));
+            assertTrue(Phase2TestSupport.containsText(a.root, "松屿退货仓 8 号"));
+            Phase2TestSupport.screenshotP2(a.root, "p2_after_sale_return_form");
+            click(a.root, "复制地址");
+            var clip = a.getSystemService(android.content.ClipboardManager.class).getPrimaryClip();
+            assertTrue(clip.getItemAt(0).getText().toString().contains("松屿退货仓 8 号"));
+
+            type(a.root, "退货快递公司", "顺丰速运");
+            type(a.root, "退货快递单号", "SF-RET-889900");
+            click(a.root, "提交退货单号");
+            await(() -> !a.busy && "RETURN_IN_TRANSIT".equals(a.p2.afterSale.optString("status")));
+
+            Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/after-sales/" + saleNo + "/confirm-return",
+                    json("decision", "APPROVE"), adminToken);
+            AfterSaleScreens.openDetail(a, saleNo, false);
+            await(() -> !a.reading && "REFUNDED".equals(a.p2.afterSale.optString("status")));
+            assertTrue(Phase2TestSupport.containsText(a.root, "原路退款凭证"));
+            assertTrue(Phase2TestSupport.containsText(a.root, a.p2.afterSale.getJSONObject("refund").getString("provider_refund_no")));
+            Phase2TestSupport.screenshotP2(a.root, "p2_after_sale_refunded");
+        }
+    }
+
+    @Test public void acUi2_05_errorMicrocopyAndCashierExpired() throws Exception {
+        String expiredMsg = Phase2Tokens.errorMessage("ORDER_PAYMENT_EXPIRED", "ORDER_PAYMENT_EXPIRED");
+        assertTrue(expiredMsg.contains("30 分钟"));
+        assertFalse(expiredMsg.contains("ORDER_PAYMENT_EXPIRED"));
+        String winMsg = Phase2Tokens.errorMessage("AFTER_SALE_WINDOW_EXPIRED", "AFTER_SALE_WINDOW_EXPIRED");
+        assertTrue(winMsg.contains("7 天"));
+        assertFalse(winMsg.contains("AFTER_SALE_WINDOW_EXPIRED"));
+        String openMsg = Phase2Tokens.errorMessage("AFTER_SALE_ALREADY_OPEN", "AFTER_SALE_ALREADY_OPEN");
+        assertFalse(openMsg.contains("AFTER_SALE_ALREADY_OPEN"));
+
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            a.order = Phase2TestSupport.sampleOrder("SY202612240099", "PENDING_PAYMENT")
+                    .put("payment_deadline_at", Instant.now().minusSeconds(10).toString());
+            CashierScreens.openCashier(a, true);
+            assertTrue(Phase2TestSupport.containsText(a.root, "支付已超时，订单已自动取消"));
+            assertFalse(find(a.root, "订单已超时").isEnabled());
+        }
+    }
+
+    @Test public void acUi2_05b_rejectReasonAndLatePaymentRealBackend() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            String adminToken = Phase2TestSupport.adminLogin();
+            // 1. Real backend late-payment on canceled order
+            checkoutP2(a, "13800000024");
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
+            String lateOrderNo = a.order.getString("order_no");
+            click(a.root, "取消订单");
+            positive();
+            await(() -> !a.busy && !a.reading && "CANCELED".equals(a.order.optString("status")));
+            JSONObject hookRes = Phase2TestSupport.sendSignedWebhook(lateOrderNo, 6900);
+            assertEquals("LATE_PAYMENT_REFUND_QUEUED", hookRes.getString("reconcile_action"));
+            a.loadOrder(lateOrderNo);
+            await(() -> !a.reading && a.order.optJSONObject("late_payment") != null);
+            assertEquals("CANCELED", a.order.getString("status"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "迟到支付待退回"));
+            assertNull(find(a.root, "立即支付"));
+            assertNull(find(a.root, "去支付"));
+
+            // 2. Real backend reject reason microcopy
+            a.go(0);
+            await(() -> !a.loading);
+            click(a.root, "加入购物车 林间帆布包");
+            click(a.root, "购物车 1");
+            click(a.root, "去结算");
+            await(() -> !a.reading && CHECKOUT.equals(a.screen));
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
+            String rejOrderNo = a.order.getString("order_no");
+            click(a.root, "立即支付");
+            click(a.root, "确认支付 ¥69.00");
+            await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
+            click(a.root, "查看订单详情");
+            await(() -> !a.reading && "PAID".equals(a.order.optString("status")));
+            click(a.root, "申请退款");
+            click(a.root, "其他原因");
+            click(a.root, "提交售后申请");
+            await(() -> !a.busy && AfterSaleScreens.AFTER_SALE_DETAIL.equals(a.screen));
+            String saleNo = a.p2.afterSale.getString("after_sale_no");
+            Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/after-sales/" + saleNo + "/review",
+                    json("decision", "REJECT", "reject_reason", "商品已备货完成请核实"), adminToken);
+            a.loadOrder(rejOrderNo);
+            await(() -> !a.reading && "PAID".equals(a.order.optString("status")));
+            assertTrue(Phase2TestSupport.containsText(a.root, "商家已驳回本次申请，原因：商品已备货完成请核实"));
         }
     }
 }

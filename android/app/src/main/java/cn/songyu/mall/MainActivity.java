@@ -63,6 +63,7 @@ public class MainActivity extends Activity {
     static final String[] STATE_NAMES = {"全部", "待支付", "待发货", "已发货", "已完成", "已取消", "售后中", "已退款"};
     static final String[] ADDRESS_FIELDS = {"recipient_name", "recipient_phone", "province", "city", "district", "detail_address"};
     final Photos photos = new Photos(this);
+    final Phase2State p2 = new Phase2State();
     final List<JSONObject> addresses = new ArrayList<>();
     final Set<String> changed = new HashSet<>();
     JSONObject user, order, editing, selected, preview;
@@ -143,6 +144,7 @@ public class MainActivity extends Activity {
         orders = new JSONArray();
         addresses.clear();
         order = editing = selected = preview = null;
+        p2.reset();
         placing = sending = loading = busy = reading = choosing = false;
         conversation = status = problem = "";
         product = follow = pending = ticketId = null;
@@ -197,7 +199,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    void error(Api.Failure failure) { toast(failure.getMessage()); }
+    void error(Api.Failure failure) { toast(Phase2Tokens.errorMessage(failure)); }
 
     // Accumulate small address books and the local searchable catalog before replacing the current view.
     void pages(String path, int number, List<JSONObject> rows, Consumer<List<JSONObject>> done,
@@ -439,6 +441,10 @@ public class MainActivity extends Activity {
             top.addView(account);
         } else if (screen.isEmpty() && tab == 1) top.addView(button("刷新", false, this::refresh));
         else if (screen.equals(ORDER)) top.addView(button("刷新", false, () -> loadOrder(order.optString("order_no"))));
+        else if (screen.equals(LogisticsScreen.LOGISTICS) && p2.logistics != null)
+            top.addView(button("刷新", false, () -> LogisticsScreen.open(this, p2.logistics.optString("order_no"))));
+        else if (screen.equals(AfterSaleScreens.AFTER_SALE_DETAIL) && p2.afterSale != null)
+            top.addView(button("刷新", false, () -> AfterSaleScreens.openDetail(this, p2.afterSale.optString("after_sale_no"), false)));
         else if (!screen.equals(LOGIN)) {
             TextView shop = label(name, 13, MUTED, false);
             shop.setMaxWidth(dp(108));
@@ -462,6 +468,10 @@ public class MainActivity extends Activity {
             page.addView(button("重新加载", true, () -> {
                 if (screen.equals(ADDR) || screen.equals(CHECKOUT)) loadAddresses(screen);
                 else if (screen.equals(ORDER)) loadOrder(order.optString("order_no"));
+                else if (screen.equals(LogisticsScreen.LOGISTICS) && order != null)
+                    LogisticsScreen.open(this, order.optString("order_no"));
+                else if (screen.equals(AfterSaleScreens.AFTER_SALE_DETAIL) && p2.afterSale != null)
+                    AfterSaleScreens.openDetail(this, p2.afterSale.optString("after_sale_no"), false);
                 else loadOrders(1);
             }));
         } else switch (screen) {
@@ -471,7 +481,12 @@ public class MainActivity extends Activity {
             case EDIT -> addressForm();
             case PRODUCT -> details();
             case CHECKOUT -> confirmation();
-            case ORDER -> orderDetail();
+            case ORDER -> OrderDetailScreen.render(this);
+            case CashierScreens.CASHIER -> CashierScreens.renderCashier(this);
+            case CashierScreens.PAY_RESULT -> CashierScreens.renderPayResult(this);
+            case LogisticsScreen.LOGISTICS -> LogisticsScreen.render(this);
+            case AfterSaleScreens.AFTER_SALE_APPLY -> AfterSaleScreens.renderApply(this);
+            case AfterSaleScreens.AFTER_SALE_DETAIL -> AfterSaleScreens.renderDetail(this);
             default -> {
                 if (tab == 0) home();
                 else if (tab == 1) basket();
@@ -1383,7 +1398,7 @@ public class MainActivity extends Activity {
         LinearLayout choices = box(true, 0);
         filters.addView(choices);
         filters.setHorizontalScrollBarEnabled(false);
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < STATES.length; i++) {
             String code = STATES[i];
             TextView choice = button(STATE_NAMES[i], code.equals(status), () -> { status = code; loadOrders(1); });
             choice.setTextSize(13);
@@ -1398,11 +1413,21 @@ public class MainActivity extends Activity {
         for (int i = 0; i < orders.length(); i++) {
             JSONObject entry = orders.optJSONObject(i);
             String number = entry.optString("order_no"), state = entry.optString("status");
-            boolean pending = state.equals("PENDING_PAYMENT"), canceled = state.equals("CANCELED");
+            String asStatus = Phase2Tokens.afterSaleStatus(entry);
+            String lpStatus = Phase2Tokens.latePaymentStatus(entry);
+            int[] colors = Phase2Tokens.statusColors(state, asStatus);
             LinearLayout card = card(), row = box(true, 0);
             flex(row, label(localTime(entry.optString("created_at")), 12, MUTED, false));
-            row.addView(tag(statusName(state), pending ? AMBER : canceled ? 0xfff2f1ec : LIGHT, pending ? WARN : canceled ? FAINT : GREEN));
+            String badgeTitle = "AFTER_SALE_OPEN".equals(state) ? Phase2Tokens.afterSaleStatusTitle(asStatus) : statusName(state);
+            row.addView(Phase2Ui.badge(this, badgeTitle, colors[0], colors[1], colors[2]));
             card.addView(row);
+            if ("CANCELED".equals(state) && !lpStatus.isEmpty()) {
+                boolean refunded = "LATE_PAID_REFUNDED".equals(lpStatus);
+                card.addView(Phase2Ui.badge(this, refunded ? "迟到支付已退回" : "迟到支付待退回",
+                        refunded ? Phase2Tokens.DONE_BG : PINK,
+                        refunded ? Phase2Tokens.DONE_BORDER : Phase2Tokens.FAIL_BORDER,
+                        refunded ? Phase2Tokens.DONE_FG : RED), WRAP_CONTENT, WRAP_CONTENT);
+            }
             card.addView(label(entry.isNull("name") ? "历史订单" : entry.optString("name"), 16, INK, true));
             card.addView(label("订单号  " + number, 13, MUTED, false));
             card.addView(amount(entry.optLong("payable_cents"), 18, false));
@@ -1430,75 +1455,6 @@ public class MainActivity extends Activity {
 
     static long remainingSeconds(long deadline, long now) {
         return Math.max(0, (deadline - now + 999) / 1000);
-    }
-
-    void orderDetail() {
-        String state = order.optString("status"), number = order.optString("order_no");
-        boolean unpaid = state.equals("PENDING_PAYMENT"), canceled = state.equals("CANCELED");
-        LinearLayout banner = card(), row = box(true, 0);
-        outline(banner, unpaid ? AMBER : canceled ? 0xfff2f1ec : LIGHT, unpaid ? 0xfff0d5a8 : LINE, 16);
-        flex(row, label(statusName(state), 18, unpaid ? WARN : canceled ? MUTED : GREEN, true));
-        if (unpaid) row.addView(tag("已锁库存", WHITE, WARN));
-        banner.addView(row);
-        if (unpaid) {
-            timer = label("", 18, WARN, true);
-            timer.setFontFeatureSettings("tnum");
-            banner.addView(timer);
-            banner.addView(label("当前版本暂未开通在线支付，可取消订单释放库存。", 13, WARN, false));
-            long deadline = OffsetDateTime.parse(order.optString("payment_deadline_at")).toInstant().toEpochMilli();
-            tick = () -> {
-                long seconds = remainingSeconds(deadline, System.currentTimeMillis());
-                timer.setText(String.format(Locale.ROOT, "剩余支付时间  %02d:%02d", seconds / 60, seconds % 60));
-                if (seconds > 0) handler.postDelayed(tick, 1000);
-                else if (!number.equals(expiredNumber) && !busy) { expiredNumber = number; loadOrder(number); }
-            };
-            handler.post(tick);
-        } else if (canceled) {
-            String reason = order.optString("canceled_reason");
-            banner.addView(label(reason.equals("LEGACY_DEMO") ? "历史模拟订单 · 原状态 " + order.optString("legacy_status") :
-                    reason.equals("PAYMENT_TIMEOUT") ? "支付已超时，库存已释放" : "订单已取消，库存已释放", 13, MUTED, false));
-        }
-        LinearLayout address = card();
-        address.addView(label("收货信息", 15, INK, true));
-        addressInfo(address, order.optJSONObject("address_snapshot"));
-        LinearLayout items = card();
-        items.addView(label(name, 14, GREEN, true));
-        JSONArray lines = order.optJSONArray("items");
-        for (int i = 0; i < lines.length(); i++) {
-            JSONObject item = lines.optJSONObject(i);
-            line(items, item.optString("product_image_snapshot"), item.optString("product_name_snapshot"), "",
-                    item.optLong("unit_price_cents_snapshot"), item.optInt("qty"), item.optLong("line_total_cents"), "");
-        }
-        pair(items, "商品总额", money(order.optLong("subtotal_cents")));
-        pair(items, unpaid || canceled ? "应付金额" : "实付金额", money(order.optLong("payable_cents")));
-        LinearLayout info = card();
-        pair(info, "订单号", number);
-        TextView copy = tag("复制", LIGHT, GREEN);
-        copy.setOnClickListener(v -> {
-            getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("订单号", number));
-            toast("已复制订单号");
-        });
-        info.addView(copy, WRAP_CONTENT, WRAP_CONTENT);
-        pair(info, "所属店铺", name);
-        pair(info, "下单时间", localTime(order.optString("created_at")));
-        pair(info, "订单状态", statusName(state));
-        if (unpaid) {
-            TextView cancel = button("取消订单", false, () -> confirm("确认取消订单？",
-                    "取消后将释放已锁定库存，订单无法恢复。", "确认取消", () -> cancelOrder(number)));
-            cancel.setTextColor(RED);
-            outline(cancel, WHITE, 0xffefc6bf, 22);
-            page.addView(cancel);
-        }
-        LinearLayout actions = bar();
-        flex(actions, button("问客服", false, () -> go(3)));
-        gap(actions, 10);
-        if (unpaid) {
-            TextView pay = button("去支付（即将开放）", false, () -> toast("真实支付渠道将在第 2 阶段接入，当前订单已保存为待支付状态"));
-            pay.setTextColor(0xff5e7d6e);
-            round(pay, 0xfff2f6f3, 22);
-            ((GradientDrawable)pay.getBackground()).setStroke(dp(1), 0xffb5cbbf, dp(5), dp(4));
-            actions.addView(pay, dp(196), WRAP_CONTENT);
-        } else if (!canceled) flex(actions, button("查看物流", false, () -> ask("查物流 " + number)));
     }
 
     void cancelOrder(String number) {
@@ -1682,6 +1638,17 @@ public class MainActivity extends Activity {
             case ADDR -> { if (choosing) loadAddresses(CHECKOUT); else show(ACCOUNT); }
             case CHECKOUT -> go(1);
             case ORDER -> go(2);
+            case CashierScreens.CASHIER, CashierScreens.PAY_RESULT, LogisticsScreen.LOGISTICS -> {
+                if (order != null) loadOrder(order.optString("order_no"));
+                else go(2);
+            }
+            case AfterSaleScreens.AFTER_SALE_APPLY -> show(ORDER);
+            case AfterSaleScreens.AFTER_SALE_DETAIL -> {
+                String no = p2.afterSale != null ? p2.afterSale.optString("order_no")
+                        : (order != null ? order.optString("order_no") : "");
+                if (!no.isEmpty()) loadOrder(no);
+                else go(2);
+            }
             case ACCOUNT, LOGIN -> go(tab);
             default -> { if (tab != 0 || !screen.isEmpty()) go(0); else super.onBackPressed(); }
         }

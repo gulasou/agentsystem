@@ -49,6 +49,7 @@ final class Api {
         conn.setConnectTimeout(4000);
         conn.setReadTimeout(path.equals("/chat") ? 70000 : 10000);
         if (!bearer.isEmpty() && (path.startsWith(CUSTOMER + "/") || path.startsWith(shop + "/orders")
+                || path.startsWith(shop + "/after-sales") || path.startsWith("/api/v1/sandbox/payments/")
                 || path.equals("/chat") || path.equals("/tickets")))
             conn.setRequestProperty("Authorization", "Bearer " + bearer);
         if (ticket) conn.setRequestProperty("X-Ticket-Token", credential);

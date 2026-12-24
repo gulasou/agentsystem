@@ -18,10 +18,17 @@ sys.path.insert(0, str(android.parent))
 
 with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
+    admin_password = secrets.token_urlsafe(24)
+    webhook_secret = secrets.token_hex(32)
     os.environ.update(RAG_MERCHANT_DB=str(Path(tmp) / "merchant.db"),
                       RAG_TICKETS_DB=str(Path(tmp) / "tickets.db"),
-                      RAG_AGENT_TOKEN=secrets.token_urlsafe(24), RAG_MODEL_URL="", RAG_LOGISTICS_URL="",
+                      RAG_AGENT_TOKEN=admin_password,
+                      RAG_PAYMENT_WEBHOOK_SECRET=webhook_secret,
+                      RAG_PAYMENT_SANDBOX_ENABLED="1",
+                      RAG_PAYMENT_AUTO_REFUND_LATE="0",
+                      RAG_MODEL_URL="", RAG_LOGISTICS_URL="",
                       MALL_PORT=str(sock.getsockname()[1]), MALL_DEVICE=secrets.token_hex(16),
+                      MALL_ADMIN_PASSWORD=admin_password,
                       MALL_INTEGRATION="1")
     from app import app
     from merchant import session_digest
