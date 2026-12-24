@@ -5,7 +5,13 @@ import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
+import android.widget.EditText;
+import org.json.JSONObject;
 import org.junit.Test;
+import java.util.UUID;
+import java.time.Instant;
+import static cn.songyu.mall.Api.json;
+import static cn.songyu.mall.MainActivity.*;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
@@ -63,9 +69,279 @@ public class MallTest {
         assertTrue(view.performClick());
     }
 
+    private static org.robolectric.android.controller.ActivityController<MainActivity> start() {
+        String port = System.getenv("MALL_PORT");
+        assumeTrue("请用 android/check.py 运行隔离联调", "1".equals(System.getenv("MALL_INTEGRATION")) && port != null);
+        Api.host = "http://127.0.0.1:" + Integer.parseInt(port);
+        return Robolectric.buildActivity(MainActivity.class).setup();
+    }
+
+    @Test public void moneyKeepsIntegerCents() {
+        assertEquals("¥0.00", money(0));
+        assertEquals("¥19.90", money(1990));
+        assertEquals("¥92233720368547758.07", money(Long.MAX_VALUE));
+    }
+
+    @Test public void countdownRoundsUpAndStopsAtZero() {
+        long end = Instant.parse("2026-12-24T00:30:00Z").toEpochMilli();
+        assertEquals(1800, remainingSeconds(end, end - 1800000));
+        assertEquals(1, remainingSeconds(end, end - 1));
+        assertEquals(0, remainingSeconds(end, end));
+        assertEquals(0, remainingSeconds(end, end + 60000));
+    }
+
+    private static void type(View root, String key, String text) {
+        EditText v = (EditText) find(root, key);
+        assertNotNull(key, v);
+        v.setText(text);
+    }
+
+    private static void positive() {
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void account(MainActivity a, String phone, boolean register) throws Exception {
+        if (register) click(a.root, "注册");
+        type(a.root, "手机号", phone);
+        type(a.root, "密码", "Test12345");
+        if (register) type(a.root, "确认密码", "Test12345");
+        click(a.root, register ? "提交注册并登录" : "提交登录");
+        await(() -> a.user != null && !a.reading && !a.loading);
+    }
+
+    private static void checkout(MainActivity a, String phone) throws Exception {
+        await(() -> !a.loading);
+        assertFalse(a.offline);
+        click(a.root, "加入购物车 晨雾保温杯");
+        click(a.root, "购物车 1");
+        click(a.root, "去结算");
+        account(a, phone, true);
+        assertEquals(CHECKOUT, a.screen);
+        assertFalse(find(a.root, "提交订单（待支付）").isEnabled());
+        click(a.root, "选择收货地址");
+        await(() -> !a.reading);
+        click(a.root, "新增收货地址");
+        type(a.root, "收货人", "林知夏");
+        type(a.root, "手机号", phone);
+        type(a.root, "省份", "浙江省");
+        type(a.root, "城市", "杭州市");
+        type(a.root, "区县", "西湖区");
+        type(a.root, "详细地址", "松屿路 12 号");
+        click(a.root, "保存地址");
+        await(() -> !a.busy && !a.reading);
+        assertEquals(CHECKOUT, a.screen);
+        assertTrue(a.isDefault(a.selected));
+    }
+
+    @Test public void acUi01GuestCheckoutLoginAndExpiredSession() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            String phone = "13800000001";
+            checkout(a, phone);
+            String before = a.checkoutBody().getString("client_request_id");
+            assertEquals(4, UUID.fromString(before).version());
+            a.api.call("POST", Api.CUSTOMER + "/logout", json(), "");
+            click(a.root, "提交订单（待支付）");
+            await(() -> LOGIN.equals(a.screen));
+            assertNull(a.user);
+            assertTrue(a.addresses.isEmpty());
+            assertNull(a.order);
+            assertFalse(a.prefs.contains("session"));
+            screenshot(a.root, "login");
+            account(a, phone, false);
+            assertEquals(CHECKOUT, a.screen);
+            assertEquals(Integer.valueOf(1), a.cart.get("P-01"));
+            assertEquals(before, a.checkoutBody().getString("client_request_id"));
+            a.change("P-01", 2);
+            String after = a.checkoutBody().getString("client_request_id");
+            assertNotEquals(before, after);
+            a.selectAddress(json("id", "different"));
+            assertNotEquals(after, a.checkoutBody().getString("client_request_id"));
+        }
+    }
+
+    @Test public void acUi02SoldOutPriceAndStockConflict() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            assertEquals(11, a.products.size());
+            assertNotNull(find(a.root, "仅剩 3 件"));
+            assertNotNull(find(a.root, "暂无商品图"));
+            assertNotNull(find(a.root, "已售罄"));
+            assertFalse(find(a.root, "加入购物车 测试商品11").isEnabled());
+            click(a.root, "测试商品11");
+            assertFalse(find(a.root, "暂时缺货").isEnabled());
+            screenshot(a.root, "sold-out");
+            a.onBackPressed();
+            checkout(a, "13800000002");
+            String key = a.checkoutBody().getString("client_request_id");
+            a.products.get("P-01").put("price_cents", 7001);
+            a.render();
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing);
+            assertEquals("商品价格已更新", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
+            assertEquals(8900, a.price("P-01"));
+            assertNotNull(find(a.root, "¥89.00"));
+            assertEquals(key, a.checkoutBody().getString("client_request_id"));
+            positive();
+            a.change("P-01", 99);
+            a.products.get("P-01").put("stock_qty", 99);
+            a.render();
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing);
+            assertEquals("部分商品库存不足", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
+            assertFalse(find(a.root, "提交订单（待支付）").isEnabled());
+            positive();
+            assertEquals(1, a.tab);
+        }
+    }
+
+    @Test public void acUi03CheckoutSnapshotAndCancel() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkout(a, "13800000003");
+            screenshot(a.root, "checkout");
+            click(a.root, "提交订单（待支付）");
+            assertFalse(find(a.root, "正在提交订单…").isEnabled());
+            assertFalse(find(a.root, "选择收货地址").isEnabled());
+            assertFalse(find(a.root, "返回").isEnabled());
+            a.onBackPressed();
+            assertEquals(CHECKOUT, a.screen);
+            await(() -> !a.placing && !a.loading);
+            assertEquals(ORDER, a.screen);
+            assertTrue(a.cart.isEmpty());
+            assertFalse(a.order.getBoolean("idempotent_replay"));
+            assertNotNull(find(a.root, "待支付"));
+            assertNotNull(find(a.root, "浙江省 杭州市 西湖区 松屿路 12 号"));
+            assertNull(find(a.root, "查看物流"));
+            assertNotNull(find(a.root, "问客服"));
+            assertNotNull(find(a.root, "去支付（即将开放）"));
+            screenshot(a.root, "pending");
+            assertTrue(a.timer.getText().toString().matches("剩余支付时间  (30:00|29:[0-5][0-9])"));
+            click(a.root, "取消订单");
+            assertEquals("确认取消订单？", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
+            positive();
+            await(() -> !a.busy && !a.reading && !a.loading && "CANCELED".equals(a.order.optString("status")));
+            assertEquals("CANCELED", a.order.getString("status"));
+            assertNotNull(find(a.root, "已取消"));
+            assertNull(find(a.root, "取消订单"));
+            assertNull(find(a.root, "查看物流"));
+            screenshot(a.root, "canceled");
+            a.onBackPressed();
+            await(() -> !a.reading);
+            click(a.root, "已取消");
+            await(() -> !a.reading);
+            assertEquals(1, a.orders.length());
+            screenshot(a.root, "orders");
+        }
+    }
+
+    @Test public void replayLostResponseAndRefreshAtUtcDeadline() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkout(a, "13800000004");
+            JSONObject first = a.api.call("POST", a.api.shop + "/orders", a.checkoutBody(), "");
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading);
+            assertTrue(a.order.getBoolean("idempotent_replay"));
+            assertEquals(first.getString("order_no"), a.order.getString("order_no"));
+            a.api.call("POST", a.api.shop + "/orders/" + first.getString("order_no") + "/cancel", json(), "");
+            a.order.put("payment_deadline_at", Instant.now().minusSeconds(1).toString());
+            a.render();
+            await(() -> !a.reading && !a.loading && "CANCELED".equals(a.order.optString("status")));
+            assertNotNull(find(a.root, "已取消"));
+        }
+    }
+
+    @Test public void claimLegacyAndManageAddresses() throws Exception {
+        var prefs = org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("mall", 0);
+        prefs.edit().putString("customer", System.getenv("MALL_DEVICE")).commit();
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            click(a.root, "登录");
+            account(a, "13800000005", true);
+            await(() -> a.preview != null);
+            assertEquals(1, a.preview.optInt("count"));
+            assertEquals("发现本机历史订单", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
+            positive();
+            await(() -> a.claimed == 1 && a.preview != null);
+            click(a.root, "订单");
+            await(() -> !a.reading);
+            assertEquals(1, a.orders.length());
+            click(a.root, "查看订单 1000000000000001");
+            await(() -> !a.reading && !a.loading);
+            assertEquals("LEGACY_DEMO", a.order.getString("canceled_reason"));
+            assertNotNull(find(a.root, "历史订单未记录收货地址"));
+            assertNull(find(a.root, "取消订单"));
+            a.onBackPressed();
+            await(() -> !a.reading);
+            click(a.root, "账号");
+            screenshot(a.root, "account");
+            for (int i = 0; i < 11; i++) {
+                a.api.call("POST", Api.ADDRESSES, json("recipient_name", "林知夏", "recipient_phone", "13800000005",
+                        "province", "浙江省", "city", "杭州市", "district", "西湖区", "detail_address", "松屿路 " + i + " 号"), "");
+            }
+            click(a.root, "收货地址管理");
+            await(() -> !a.reading);
+            assertEquals(11, a.addresses.size());
+            click(a.root, "设为默认");
+            await(() -> !a.busy && !a.reading);
+            assertEquals("松屿路 10 号", a.addresses.get(0).optString("detail_address"));
+            screenshot(a.root, "addresses");
+            click(a.root, "编辑");
+            type(a.root, "详细地址", "松屿路 20 号");
+            screenshot(a.root, "address-form");
+            click(a.root, "保存地址");
+            await(() -> !a.busy && !a.reading);
+            assertEquals("松屿路 20 号", a.addresses.get(0).optString("detail_address"));
+            click(a.root, "删除");
+            positive();
+            await(() -> !a.busy && !a.reading && a.addresses.size() == 10);
+            assertEquals(10, a.addresses.size());
+            assertTrue(a.isDefault(a.addresses.get(0)));
+            a.onBackPressed();
+            click(a.root, "退出登录");
+            positive();
+            await(() -> a.user == null && !a.loading);
+            assertTrue(a.addresses.isEmpty());
+            assertNull(a.preview);
+            assertEquals(0, a.orders.length());
+            assertFalse(prefs.contains("session"));
+        }
+    }
+
+    @Test public void restartAndSwitchAccountKeepsCartsPrivate() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkout(a, "13800000007");
+            String request = a.checkoutBody().getString("client_request_id");
+            controller.recreate();
+            MainActivity restored = controller.get();
+            await(() -> !restored.loading);
+            assertNotNull(restored.user);
+            assertEquals(request, restored.checkoutBody().getString("client_request_id"));
+            click(restored.root, "账号");
+            click(restored.root, "退出登录");
+            positive();
+            await(() -> restored.user == null && !restored.loading);
+            assertTrue(restored.cart.isEmpty());
+            click(restored.root, "登录");
+            account(restored, "13800000008", true);
+            assertTrue(restored.cart.isEmpty());
+            click(restored.root, "订单");
+            await(() -> !restored.reading);
+            assertEquals(0, restored.orders.length());
+            click(restored.root, "账号");
+            click(restored.root, "收货地址管理");
+            await(() -> !restored.reading);
+            assertTrue(restored.addresses.isEmpty());
+        }
+    }
+
     @Test public void browseOrderAndChat() throws Exception {
-        assumeTrue("先启动隔离测试服务", "1".equals(System.getenv("MALL_INTEGRATION")));
-        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+        try (var controller = start()) {
             MainActivity a = controller.get();
             await(() -> !a.loading);
             assertFalse(a.offline);
@@ -79,31 +355,56 @@ public class MallTest {
             click(a.root, "发送");
             await(() -> !a.sending);
             assertTrue(a.messages.get(3).optString("text").contains("松绿"));
+            screenshot(a.root, "chat");
             click(a.root, "商城");
             click(a.root, "加入购物车 晨雾保温杯");
             click(a.root, "加入购物车 林间帆布包");
             click(a.root, "购物车 2");
-            assertNotNull(find(a.root, "合计  ¥158"));
+            assertNotNull(find(a.root, "合计  ¥158.00"));
             screenshot(a.root, "cart");
-            click(a.root, "去结算");
-            ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
-            await(() -> a.tab == 2 && !a.loading && !a.placing);
-            assertTrue(a.cart.isEmpty());
-            assertEquals(1, a.orders.length());
-            screenshot(a.root, "orders");
-            click(a.root, "问客服查物流");
-            await(() -> !a.sending);
-            String answer = a.messages.get(5).optString("text");
-            screenshot(a.root, "chat");
-            assertTrue(answer, answer.contains("待发货") && answer.contains(a.orders.getJSONObject(0).getString("number")));
-            assertTrue(answer.contains("晨雾保温杯") && answer.contains("林间帆布包"));
-            assertTrue(a.scroll.getScrollY() + a.scroll.getHeight() >= a.page.getHeight());
+            click(a.root, "客服");
             click(a.root, "转人工");
             await(() -> !a.sending);
             click(a.root, "提交人工工单");
-            ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            positive();
             await(() -> a.ticketId != null);
             assertNotNull(find(a.root, "工单回复"));
+            assertFalse(a.ticketToken.isEmpty());
+        }
+    }
+
+    // AC-UI-04: check.py intercepts both calls and rejects credentials outside X-Ticket-Token.
+    @Test public void acUi04TicketHeaderAndAppend() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            click(a.root, "登录");
+            account(a, "13800000006", true);
+            click(a.root, "客服");
+            a.ticket("测试补充问题");
+            positive();
+            await(() -> a.ticketId != null);
+            String key = a.scope() + ":access";
+            String token = a.prefs.getString(key, "");
+            assertFalse(token.isEmpty());
+            AlertDialog old = ShadowAlertDialog.getLatestAlertDialog();
+            click(a.root, "工单回复");
+            await(() -> ShadowAlertDialog.getLatestAlertDialog() != old);
+            AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+            ((EditText) shadowOf(details).getView()).setText("请核对包装");
+            positive();
+            await(() -> ShadowAlertDialog.getLatestAlertDialog() != details);
+            assertTrue(shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getMessage().toString().contains("请核对包装"));
+            assertTrue(token.equals(a.prefs.getString(key, "")));
+            ShadowAlertDialog.getLatestAlertDialog().dismiss();
+            click(a.root, "商城");
+            click(a.root, "账号");
+            click(a.root, "退出登录");
+            positive();
+            await(() -> a.user == null && !a.loading);
+            assertFalse(a.prefs.contains(key));
+            assertNull(a.ticketId);
+            assertTrue(a.messages.isEmpty());
         }
     }
 }

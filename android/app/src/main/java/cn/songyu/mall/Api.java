@@ -12,23 +12,48 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 final class Api {
-    static final String HOST = "http://127.0.0.1:8075";
-    final String customer;
-    final String store;
+    static String host = "http://127.0.0.1:8075";
+    static final String CUSTOMER = "/api/v1/customer";
+    static final String ADDRESSES = CUSTOMER + "/addresses";
+    static final String PREVIEW = CUSTOMER + "/device-orders/preview";
+    final String bearer, store, shop;
 
-    Api(String customer, String store) {
-        this.customer = customer;
+    Api(String bearer, String store) {
+        this.bearer = bearer;
         this.store = store;
+        shop = "/api/v1/stores/" + (store.isEmpty() ? "default" : store);
     }
 
-    JSONObject call(String path, JSONObject body, String conversation) throws IOException, JSONException {
-        if (!store.isEmpty()) path += (path.contains("?") ? "&" : "?") + "store=" + store;
-        HttpURLConnection conn = (HttpURLConnection) new URL(HOST + path).openConnection();
+    static final class Failure extends IOException {
+        final int status;
+        final String code;
+        final JSONObject details;
+
+        Failure(int status, JSONObject error) {
+            super(error.optString("message", "请求失败 " + status));
+            this.status = status;
+            code = error.optString("code");
+            details = error.optJSONObject("details") == null ? json() : error.optJSONObject("details");
+        }
+    }
+
+    JSONObject call(String method, String path, JSONObject body, String credential) throws IOException, JSONException {
+        boolean ticket = path.startsWith("/tickets/");
+        boolean chat = path.startsWith("/chat");
+        String url = host + path;
+        if (!store.isEmpty() && !path.startsWith("/api/"))
+            url += (path.contains("?") ? "&" : "?") + "store=" + store;
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod(method);
         conn.setConnectTimeout(4000);
         conn.setReadTimeout(path.equals("/chat") ? 70000 : 10000);
-        conn.setRequestProperty("X-Customer-Token", customer);
-        if (!conversation.isEmpty()) conn.setRequestProperty("X-Conversation-Token", conversation);
+        if (!bearer.isEmpty() && (path.startsWith(CUSTOMER + "/") || path.startsWith(shop + "/orders")
+                || path.equals("/chat") || path.equals("/tickets")))
+            conn.setRequestProperty("Authorization", "Bearer " + bearer);
+        if (ticket) conn.setRequestProperty("X-Ticket-Token", credential);
+        if (path.equals(PREVIEW)) conn.setRequestProperty("X-Device-Id", credential);
+        if (chat && !credential.isEmpty()) conn.setRequestProperty("X-Conversation-Token", credential);
         try {
             if (body != null) {
                 conn.setDoOutput(true);
@@ -38,13 +63,17 @@ final class Api {
                 }
             }
             int status = conn.getResponseCode();
-            if (status >= 300 && conn.getErrorStream() == null) throw new IOException("请求失败 " + status);
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                    status < 300 ? conn.getInputStream() : conn.getErrorStream(), StandardCharsets.UTF_8))) {
+            if (status == 204) return json();
+            var stream = status < 300 ? conn.getInputStream() : conn.getErrorStream();
+            if (stream == null) throw new Failure(status, json());
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
                 StringBuilder text = new StringBuilder();
                 for (String line; (line = reader.readLine()) != null;) text.append(line);
                 JSONObject result = new JSONObject(text.toString());
-                if (status >= 300) throw new IOException(result.optString("detail", "请求失败"));
+                if (status >= 300) {
+                    JSONObject error = result.optJSONObject("error");
+                    throw new Failure(status, error == null ? json() : error);
+                }
                 return result;
             }
         } finally {
