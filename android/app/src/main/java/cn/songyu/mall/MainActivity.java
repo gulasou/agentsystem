@@ -22,6 +22,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.time.*;
 import java.util.concurrent.ExecutorService;
@@ -58,6 +61,7 @@ public class MainActivity extends Activity {
     static final String[] STATES = {"", "PENDING_PAYMENT", "PAID", "SHIPPED", "COMPLETED", "CANCELED",
             "AFTER_SALE_OPEN", "REFUNDED"};
     static final String[] STATE_NAMES = {"全部", "待支付", "待发货", "已发货", "已完成", "已取消", "售后中", "已退款"};
+    static final String[] ADDRESS_FIELDS = {"recipient_name", "recipient_phone", "province", "city", "district", "detail_address"};
     final Photos photos = new Photos(this);
     final List<JSONObject> addresses = new ArrayList<>();
     final Set<String> changed = new HashSet<>();
@@ -98,7 +102,7 @@ public class MainActivity extends Activity {
         String prefix = scope() + ":cart:";
         for (String key : prefs.getAll().keySet())
             if (key.startsWith(prefix)) cart.put(key.substring(prefix.length()), prefs.getInt(key, 0));
-        addressId = prefs.getString(scope() + ":address", "");
+        addressId = prefs.getString(scope() + ":address", prefs.getString(scope() + ":request:address", ""));
         changed.clear();
     }
 
@@ -326,7 +330,14 @@ public class MainActivity extends Activity {
         return card;
     }
 
+    void divider(LinearLayout parent, int color) {
+        View line = new View(this);
+        line.setBackgroundColor(color);
+        parent.addView(line, MATCH_PARENT, dp(1));
+    }
+
     LinearLayout bar() {
+        if (screen.equals(ADDR) || screen.equals(CHECKOUT) || screen.equals(ORDER)) divider(root, LINE);
         LinearLayout bar = box(true, 12);
         bar.setBackgroundColor(WHITE);
         root.addView(bar, MATCH_PARENT, WRAP_CONTENT);
@@ -636,14 +647,17 @@ public class MainActivity extends Activity {
         claimBar();
         page.addView(button("收货地址管理", false, () -> { choosing = false; loadAddresses(ADDR); }));
         gap(page, 12);
-        page.addView(button("退出登录", false, () -> confirm("退出登录",
+        TextView exit = button("退出登录", false, () -> confirm("退出登录",
                 "退出后将清除本机登录状态，已提交订单可在重新登录后查看。", "确认退出", () -> {
             busy = true;
             request(CUSTOMER + "/logout", json(), data -> logout(), e -> {
                 logout();
                 toast("本机已退出，服务端会话吊销未确认");
             });
-        })));
+        }));
+        exit.setTextColor(RED);
+        outline(exit, WHITE, 0xffefc6bf, 22);
+        page.addView(exit);
     }
 
     void logout() {
@@ -759,7 +773,7 @@ public class MainActivity extends Activity {
         String id = address.optString("id");
         if (id.equals(addressId)) return;
         addressId = id;
-        prefs.edit().putString(scope() + ":address", id).remove(scope() + ":request").apply();
+        prefs.edit().putString(scope() + ":address", id).apply();
     }
 
     boolean isDefault(JSONObject address) { return address.optInt("is_default") == 1 || address.optBoolean("is_default"); }
@@ -798,15 +812,17 @@ public class MainActivity extends Activity {
             addressInfo(card, a);
             LinearLayout row = box(true, 0);
             gap(card, 8);
-            if (!isDefault(a)) flex(row, button("设为默认", false, () -> {
+            divider(card, 0xffeceee9);
+            gap(card, 8);
+            if (!isDefault(a)) row.addView(button("设为默认", false, () -> {
                 busy = true;
                 request(ADDRESSES + "/" + a.optString("id") + "/default", json(), data -> {
                     busy = false;
                     loadAddresses(ADDR);
                 }, this::failedPage);
             }));
-            else flex(row, label("默认地址", 12, GREEN, true));
-            gap(row, 6);
+            else row.addView(label("默认地址", 12, GREEN, true));
+            flex(row, new Space(this));
             row.addView(button("编辑", false, () -> { editing = a; show(EDIT); }));
             gap(row, 6);
             TextView remove = button("删除", false, () -> deleteAddress(a));
@@ -834,7 +850,7 @@ public class MainActivity extends Activity {
 
     void addressForm() {
         LinearLayout form = card();
-        String[] keys = {"recipient_name", "recipient_phone", "province", "city", "district", "detail_address"};
+        String[] keys = ADDRESS_FIELDS;
         String[] names = {"收货人", "手机号", "省份", "城市", "区县", "详细地址"};
         String[] hints = {"请填写真实姓名，2–20 字", "请填写 11 位大陆手机号", "省或直辖市", "所在城市", "所在区县", "街道、小区、楼栋与门牌号"};
         EditText[] fields = new EditText[keys.length];
@@ -848,7 +864,13 @@ public class MainActivity extends Activity {
         primary.setText("设为默认收货地址");
         primary.setChecked(addresses.isEmpty() || editing != null && isDefault(editing));
         primary.setEnabled(!primary.isChecked());
-        card().addView(primary);
+        primary.setTextColor(primary.isEnabled() ? INK : MUTED);
+        primary.setThumbTintList(android.content.res.ColorStateList.valueOf(GREEN));
+        primary.setTrackTintList(android.content.res.ColorStateList.valueOf(0xffc7ddd0));
+        LinearLayout defaults = card();
+        defaults.addView(primary);
+        if (!primary.isEnabled())
+            defaults.addView(label(addresses.isEmpty() ? "首个地址将自动设为默认地址" : "当前已是默认地址", 12, MUTED, false));
         if (editing != null) {
             TextView remove = button("删除该地址", false, () -> deleteAddress(editing));
             remove.setTextColor(RED);
@@ -949,7 +971,7 @@ public class MainActivity extends Activity {
             int size = (width() - 12) / 2;
             int count = stock(sku);
             boolean sold = !offline && count == 0;
-            card.addView(photos.view(p.optString("primary_image_url"), size, sold), MATCH_PARENT, dp(size));
+            card.addView(photos.view(p.optString("primary_image_url"), size, sold, 16), MATCH_PARENT, dp(size));
             LinearLayout info = box(false, 10);
             info.addView(label(title, 15, sold ? FAINT : INK, true));
             if (count > 0 && count <= 5) info.addView(tag("仅剩 " + count + " 件", AMBER, WARN), WRAP_CONTENT, WRAP_CONTENT);
@@ -1026,7 +1048,7 @@ public class MainActivity extends Activity {
         carousel.setHorizontalScrollBarEnabled(false);
         LinearLayout slides = box(true, 0);
         carousel.addView(slides);
-        for (String url : urls) slides.addView(photos.view(url, size, sold), dp(size), dp(size));
+        for (String url : urls) slides.addView(photos.view(url, size, sold, 12), dp(size), dp(size));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(size), dp(size));
         params.gravity = Gravity.CENTER_HORIZONTAL;
         page.addView(carousel, params);
@@ -1073,7 +1095,7 @@ public class MainActivity extends Activity {
         if (count <= 0) { cart.remove(sku); edit.remove(key); }
         else { cart.put(sku, count); edit.putInt(key, count); }
         changed.remove(sku);
-        edit.remove(scope() + ":request").apply();
+        edit.apply();
     }
 
     void add(String sku) {
@@ -1124,7 +1146,7 @@ public class MainActivity extends Activity {
             valid &= issue.isEmpty();
             LinearLayout row = box(true, 10);
             round(row, issue.isEmpty() ? WHITE : PINK, 16);
-            row.addView(photos.view(p.optString("primary_image_url"), 78, false), dp(78), dp(78));
+            row.addView(photos.view(p.optString("primary_image_url"), 78, false, 10), dp(78), dp(78));
             gap(row, 10);
             LinearLayout info = box(false, 0);
             info.addView(label(p.optString("name"), 16, INK, true));
@@ -1154,7 +1176,7 @@ public class MainActivity extends Activity {
     void line(LinearLayout card, String url, String title, String spec, long unit, int qty, long subtotal, String issue) {
         LinearLayout row = box(true, 4);
         if (!issue.isEmpty()) round(row, PINK, 10);
-        row.addView(photos.view(url, 56, false), dp(56), dp(56));
+        row.addView(photos.view(url, 56, false, 10), dp(56), dp(56));
         gap(row, 8);
         LinearLayout info = box(false, 0);
         info.addView(label(title, 15, INK, true));
@@ -1222,15 +1244,39 @@ public class MainActivity extends Activity {
         if (placing) progress(submit, "正在提交订单…");
     }
 
+    static String digest(JSONArray fields) {
+        try {
+            byte[] bytes = MessageDigest.getInstance("SHA-256").digest(fields.toString().getBytes(StandardCharsets.UTF_8));
+            return Base64.getEncoder().encodeToString(bytes);
+        } catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+
+    static String addressDigest(JSONObject address) {
+        JSONArray values = new JSONArray();
+        for (String field : ADDRESS_FIELDS) values.put(address.optString(field));
+        return digest(values);
+    }
+
     JSONObject checkoutBody() {
         JSONArray items = new JSONArray();
-        for (String sku : cart.keySet()) items.put(json("product_code", sku, "qty", cart.get(sku),
-                "expected_unit_price_cents", price(sku)));
+        JSONArray quantities = new JSONArray();
+        // TreeMap keeps the same SKU order across restarts. Price corrections retain the request ID.
+        for (String sku : cart.keySet()) {
+            quantities.put(sku).put(cart.get(sku));
+            items.put(json("product_code", sku, "qty", cart.get(sku), "expected_unit_price_cents", price(sku)));
+        }
         String key = scope() + ":request";
+        String contents = digest(quantities);
         String id = prefs.getString(key, null);
-        if (id == null) {
-            id = UUID.randomUUID().toString();
-            prefs.edit().putString(key, id).apply();
+        boolean newRequest = id == null || !contents.equals(prefs.getString(key + ":items", ""))
+                || !addressId.equals(prefs.getString(key + ":address", ""));
+        String previous = prefs.getString(key + ":snapshot", "");
+        String current = selected == null ? previous : addressDigest(selected);
+        // An in-place edit changes the destination, but the server may already have committed this ID.
+        if (newRequest || !current.equals(previous)) {
+            if (newRequest) id = UUID.randomUUID().toString();
+            prefs.edit().putString(key, id).putString(key + ":address", addressId)
+                    .putString(key + ":items", contents).putString(key + ":snapshot", current).apply();
         }
         return json("client_request_id", id, "address_id", addressId, "items", items);
     }
@@ -1239,17 +1285,27 @@ public class MainActivity extends Activity {
         if (busy || placing || selected == null || cart.isEmpty()) return;
         placing = busy = true;
         render();
-        request(api.shop + "/orders", checkoutBody(), data -> {
+        JSONObject body = checkoutBody();
+        String key = scope() + ":request";
+        String current = prefs.getString(key + ":snapshot", "");
+        request(api.shop + "/orders", body, data -> {
             placing = busy = false;
             for (String sku : new ArrayList<>(cart.keySet())) change(sku, 0);
-            prefs.edit().remove(scope() + ":address").apply();
+            prefs.edit().remove(scope() + ":address").remove(key).remove(key + ":address")
+                    .remove(key + ":items").remove(key + ":snapshot").apply();
             addressId = "";
             choosing = false;
-            if (data.optBoolean("idempotent_replay")) toast("订单已提交，已为你打开原订单");
             status = "";
             tab = 2;
             order = data;
             show(ORDER);
+            if (data.optBoolean("idempotent_replay")) {
+                if (!current.equals(addressDigest(data.optJSONObject("address_snapshot"))))
+                    new AlertDialog.Builder(this).setTitle("收货地址未更新")
+                            .setMessage("原订单已按修改前地址生成，新地址未生效；如需改用新地址，请先取消原订单再重新下单")
+                            .setPositiveButton("我知道了", null).show();
+                else toast("订单已提交，已为你打开原订单");
+            }
             refresh();
         }, e -> {
             placing = busy = false;
@@ -1330,8 +1386,10 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 6; i++) {
             String code = STATES[i];
             TextView choice = button(STATE_NAMES[i], code.equals(status), () -> { status = code; loadOrders(1); });
+            choice.setTextSize(13);
+            choice.setPadding(dp(8), dp(6), dp(8), dp(6));
+            if (i > 0) gap(choices, 6);
             choices.addView(choice);
-            gap(choices, 6);
             if (code.equals(status)) filters.post(() -> filters.scrollTo(choice.getLeft(), 0));
         }
         page.addView(filters);

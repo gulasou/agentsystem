@@ -2,6 +2,8 @@ package cn.songyu.mall;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Path;
 import android.graphics.Color;
 import android.util.Base64;
 import android.util.LruCache;
@@ -61,9 +63,21 @@ final class Photos {
         }
     }
 
-    FrameLayout view(String path, int size, boolean sold) {
-        FrameLayout frame = new FrameLayout(activity);
-        activity.round(frame, 0xffe6ece6, 12);
+    FrameLayout view(String path, int size, boolean sold, int radius) {
+        FrameLayout frame = new FrameLayout(activity) {
+            // Software canvases do not apply View.clipToOutline to child images.
+            @Override protected void dispatchDraw(Canvas canvas) {
+                if (canvas.isHardwareAccelerated()) { super.dispatchDraw(canvas); return; }
+                int r = activity.dp(radius);
+                Path clip = new Path();
+                clip.addRoundRect(0, 0, getWidth(), getHeight(), r, r, Path.Direction.CW);
+                canvas.save();
+                canvas.clipPath(clip);
+                super.dispatchDraw(canvas);
+                canvas.restore();
+            }
+        };
+        activity.round(frame, 0xffe6ece6, radius);
         LinearLayout empty = activity.box(false, 0);
         empty.setGravity(Gravity.CENTER);
         ImageView pine = activity.image(R.drawable.pine);

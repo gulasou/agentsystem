@@ -6,6 +6,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 import android.widget.EditText;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.ServerSocket;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 import org.junit.Test;
 import java.util.UUID;
@@ -43,7 +50,7 @@ public class MallTest {
         }
     }
     private static void await(BooleanSupplier condition) throws Exception {
-        for (int i = 0; i < 500 && !condition.getAsBoolean(); i++) {
+        for (int i = 0; i < 750 && !condition.getAsBoolean(); i++) {
             shadowOf(Looper.getMainLooper()).idle();
             Thread.sleep(20);
         }
@@ -122,6 +129,7 @@ public class MallTest {
         click(a.root, "选择收货地址");
         await(() -> !a.reading);
         click(a.root, "新增收货地址");
+        assertNotNull(find(a.root, "首个地址将自动设为默认地址"));
         type(a.root, "收货人", "林知夏");
         type(a.root, "手机号", phone);
         type(a.root, "省份", "浙江省");
@@ -230,10 +238,205 @@ public class MallTest {
             screenshot(a.root, "canceled");
             a.onBackPressed();
             await(() -> !a.reading);
+            assertEquals("", a.status);
+            screenshot(a.root, "orders");
+            View all = find(a.root, "全部");
+            assertEquals(0, all.getLeft());
+            assertEquals(0, ((View) all.getParent().getParent()).getScrollX());
             click(a.root, "已取消");
             await(() -> !a.reading);
             assertEquals(1, a.orders.length());
-            screenshot(a.root, "orders");
+            click(a.root, "全部");
+            await(() -> !a.reading);
+            assertEquals("", a.status);
+        }
+    }
+
+    // Hold the response open past Api's read timeout, optionally before forwarding the POST.
+    private static JSONObject submit(MainActivity a, int expected, boolean timeout) throws Exception {
+        String host = Api.host;
+        try (ServerSocket proxy = new ServerSocket()) {
+            proxy.bind(new InetSocketAddress("127.0.0.1", 0));
+            proxy.setSoTimeout(4000);
+            Api.host = "http://127.0.0.1:" + proxy.getLocalPort();
+            long start = System.nanoTime();
+            click(a.root, "提交订单（待支付）");
+            try (var socket = proxy.accept()) {
+                Api.host = host;
+                socket.setSoTimeout(4000);
+                var reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1));
+                assertEquals("POST " + a.api.shop + "/orders HTTP/1.1", reader.readLine());
+                int length = 0;
+                for (String line; !(line = reader.readLine()).isEmpty(); )
+                    if (line.regionMatches(true, 0, "Content-Length:", 0, 15))
+                        length = Integer.parseInt(line.substring(15).trim());
+                assertTrue(length > 0);
+                char[] body = new char[length];
+                for (int pos = 0; pos < length; ) {
+                    int count = reader.read(body, pos, length - pos);
+                    assertTrue(count > 0);
+                    pos += count;
+                }
+                JSONObject response = null;
+                if (expected != 0) {
+                    var conn = (HttpURLConnection) new URL(host + a.api.shop + "/orders").openConnection();
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Authorization", "Bearer " + a.bearer);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    try (var out = conn.getOutputStream()) { out.write(new String(body).getBytes(StandardCharsets.ISO_8859_1)); }
+                    assertEquals(expected, conn.getResponseCode());
+                    byte[] result;
+                    try (var in = conn.getInputStream()) { result = in.readAllBytes(); }
+                    conn.disconnect();
+                    response = new JSONObject(new String(result, StandardCharsets.UTF_8));
+                    if (!timeout) {
+                        var out = socket.getOutputStream();
+                        out.write(("HTTP/1.1 " + expected + " OK\r\nContent-Length: " + result.length
+                                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                        out.write(result);
+                    }
+                }
+                await(() -> !a.placing && !a.loading);
+                if (timeout) {
+                    assertTrue(System.nanoTime() - start >= 9_900_000_000L);
+                    assertEquals(CHECKOUT, a.screen);
+                    assertNull(a.order);
+                    assertTrue(find(a.root, "提交订单（待支付）").isEnabled());
+                }
+                return response;
+            }
+        } finally { Api.host = host; }
+    }
+
+    private static void onePending(MainActivity a) throws Exception {
+        assertFalse(a.prefs.contains(a.scope() + ":request"));
+        JSONObject orders = a.api.call("GET", a.api.shop + "/orders", null, "");
+        assertEquals(1, orders.getInt("total"));
+        assertEquals("PENDING_PAYMENT", orders.getJSONArray("items").getJSONObject(0).getString("status"));
+        assertEquals(49, a.stock("P-01"));
+        a.api.call("POST", a.api.shop + "/orders/" + a.order.getString("order_no") + "/cancel", json(), "");
+    }
+
+    @Test public void readTimeoutLogoutLoginReplaysOneOrder() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            String phone = "13800000009";
+            checkout(a, phone);
+            assertEquals(50, a.stock("P-01"));
+            JSONObject before = a.checkoutBody();
+            JSONObject first = submit(a, 201, true);
+            a.onBackPressed();
+            click(a.root, "商城");
+            click(a.root, "账号");
+            click(a.root, "退出登录");
+            positive();
+            await(() -> a.user == null && !a.loading);
+            assertNull(a.selected);
+            assertTrue(a.addresses.isEmpty() && a.cart.isEmpty());
+            assertFalse(a.prefs.contains("session"));
+            assertFalse(a.prefs.getAll().toString().contains("松屿路"));
+            assertFalse(a.prefs.getAll().toString().contains(phone));
+            assertFalse(a.prefs.getAll().toString().contains("林知夏"));
+            click(a.root, "登录");
+            account(a, phone, false);
+            click(a.root, "购物车 1");
+            click(a.root, "去结算");
+            await(() -> !a.reading);
+            JSONObject after = a.checkoutBody();
+            assertEquals(before.getString("address_id"), after.getString("address_id"));
+            assertEquals(before.getJSONArray("items").toString(), after.getJSONArray("items").toString());
+            submit(a, 200, false);
+            assertEquals(before.getString("client_request_id"), after.getString("client_request_id"));
+            assertTrue(a.order.getBoolean("idempotent_replay"));
+            assertEquals(first.getString("order_no"), a.order.getString("order_no"));
+            onePending(a);
+        }
+    }
+
+    @Test public void editedAddressAfterCommitWarnsAboutOldSnapshot() throws Exception {
+        retryEditedAddress(true);
+    }
+
+    @Test public void editedAddressBeforeDeliveryUsesNewSnapshot() throws Exception {
+        retryEditedAddress(false);
+    }
+
+    private static void retryEditedAddress(boolean committed) throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkout(a, committed ? "13800000010" : "13800000011");
+            assertEquals(50, a.stock("P-01"));
+            JSONObject before = a.checkoutBody();
+            JSONObject first = submit(a, committed ? 201 : 0, true);
+            String digestKey = a.scope() + ":request:snapshot";
+            String originalDigest = a.prefs.getString(digestKey, "");
+            assertFalse(originalDigest.isEmpty());
+            click(a.root, "选择收货地址");
+            await(() -> !a.reading);
+            click(a.root, "编辑");
+            type(a.root, "详细地址", "松屿路 21 号");
+            click(a.root, "保存地址");
+            await(() -> !a.busy && !a.reading);
+            assertNotNull(find(a.root, "浙江省 杭州市 西湖区 松屿路 21 号"));
+            assertEquals(before.toString(), a.checkoutBody().toString());
+            assertNotEquals(originalDigest, a.prefs.getString(digestKey, ""));
+            AlertDialog previous = ShadowAlertDialog.getLatestAlertDialog();
+            submit(a, committed ? 200 : 201, false);
+            assertEquals(committed, a.order.getBoolean("idempotent_replay"));
+            assertEquals(committed ? "松屿路 12 号" : "松屿路 21 号",
+                    a.order.getJSONObject("address_snapshot").getString("detail_address"));
+            AlertDialog warning = ShadowAlertDialog.getLatestAlertDialog();
+            if (committed) {
+                assertEquals(first.getString("order_no"), a.order.getString("order_no"));
+                assertTrue(warning.isShowing());
+                assertEquals("原订单已按修改前地址生成，新地址未生效；如需改用新地址，请先取消原订单再重新下单",
+                        shadowOf(warning).getMessage().toString());
+                positive();
+            } else assertSame(previous, warning);
+            onePending(a);
+        }
+    }
+
+    @Test public void requestIdentityTracksStoreSkuQuantityAndAddressId() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            checkout(a, "13800000012");
+            JSONObject address = a.selected;
+            String original = a.checkoutBody().getString("client_request_id");
+            JSONObject product = a.products.get("P-01");
+            JSONObject merchant = a.api.call("POST", "/auth/register",
+                    json("username", "test_branch", "name", "测试分店", "password", "Test12345"), "");
+            var conn = (HttpURLConnection) new URL(Api.host + "/admin/api/store").openConnection();
+            conn.setRequestProperty("X-Agent-Token", merchant.getString("token"));
+            try (var in = conn.getInputStream()) {
+                a.openStore(new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8)).getString("id"));
+            } finally { conn.disconnect(); }
+            await(() -> !a.loading);
+            assertFalse(a.offline);
+            assertTrue(a.cart.isEmpty());
+            assertEquals("", a.addressId);
+            assertNull(a.selected);
+            // Compare identical inputs without publishing a product in the empty branch.
+            a.products.put("P-01", product);
+            a.change("P-01", 1);
+            a.selectAddress(address);
+            assertNotEquals(original, a.checkoutBody().getString("client_request_id"));
+            a.openStore("");
+            await(() -> !a.loading);
+            assertEquals(Integer.valueOf(1), a.cart.get("P-01"));
+            assertEquals(address.getString("id"), a.addressId);
+            a.selectAddress(address);
+            a.change("P-01", 1);
+            assertEquals(original, a.checkoutBody().getString("client_request_id"));
+            a.change("P-01", 0);
+            a.change("P-02", 1);
+            String replaced = a.checkoutBody().getString("client_request_id");
+            assertNotEquals(original, replaced);
+            a.change("P-02", 2);
+            String increased = a.checkoutBody().getString("client_request_id");
+            assertNotEquals(replaced, increased);
+            a.selectAddress(new JSONObject(address.toString()).put("id", "different"));
+            assertNotEquals(increased, a.checkoutBody().getString("client_request_id"));
         }
     }
 
@@ -291,6 +494,7 @@ public class MallTest {
             assertEquals("松屿路 10 号", a.addresses.get(0).optString("detail_address"));
             screenshot(a.root, "addresses");
             click(a.root, "编辑");
+            assertNotNull(find(a.root, "当前已是默认地址"));
             type(a.root, "详细地址", "松屿路 20 号");
             screenshot(a.root, "address-form");
             click(a.root, "保存地址");
@@ -316,6 +520,7 @@ public class MallTest {
         try (var controller = start()) {
             MainActivity a = controller.get();
             checkout(a, "13800000007");
+            String originalAddress = a.addressId;
             String request = a.checkoutBody().getString("client_request_id");
             controller.recreate();
             MainActivity restored = controller.get();
@@ -337,6 +542,10 @@ public class MallTest {
             click(restored.root, "收货地址管理");
             await(() -> !restored.reading);
             assertTrue(restored.addresses.isEmpty());
+            assertEquals("", restored.addressId);
+            restored.change("P-01", 1);
+            restored.selectAddress(json("id", originalAddress));
+            assertNotEquals(request, restored.checkoutBody().getString("client_request_id"));
         }
     }
 
