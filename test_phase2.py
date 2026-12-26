@@ -28,7 +28,7 @@ ADDRESS = {"recipient_name": "松屿", "recipient_phone": "13800000000", "detail
 PAST = "2020-01-01T00:00:00+00:00"
 
 
-class PhaseTwo(MallFixture):
+class PaymentFixture(MallFixture):
     def setUp(self):
         super().setUp()
         self.key = secrets.token_hex(32)
@@ -101,6 +101,11 @@ class PhaseTwo(MallFixture):
         self.assertEqual(sorted(code for code, _ in results), [success] + [409]*4)
         self.assertEqual({r["error"]["code"] for code, r in results if code == 409}, {error})
 
+    def summary(self):
+        return self.api(RECON + "/summary", token=self.admin)
+
+
+class PhaseTwo(PaymentFixture):
     def test_pay_01(self):
         n = self.place()
         i = self.intent(n, "one")
@@ -197,9 +202,6 @@ class PhaseTwo(MallFixture):
             sale = self.apply(n)["after_sale_no"]
             self.review(sale, APPROVE | {"simulate_refund_fail": True}, expected=403, code="SANDBOX_DISABLED")
             self.assertEqual(self.count("refund_transactions"), 0)
-
-    def summary(self):
-        return self.api(RECON + "/summary", token=self.admin)
 
     def test_recon_01(self):
         self.paid()
@@ -482,6 +484,7 @@ class PhaseTwo(MallFixture):
             for table in ("refund_transactions", "after_sale_logs", "after_sales", "order_shipment_events",
                           "payment_transactions", "payment_intents"):
                 db.execute(f"DROP TABLE {table}")
+            db.execute("DROP INDEX IF EXISTS idx_orders_shipped_autoconfirm")
             for column in ("paid_amount_cents", "refunded_amount_cents", "auto_confirm_deadline_at",
                            "after_sale_deadline_at", "refunded_at", "pre_after_sale_status", "inventory_restored",
                            "payment_exception_flag"):

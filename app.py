@@ -2,11 +2,14 @@ import json
 import math
 import os
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from http.client import HTTPException as HTTPClientError
 from ipaddress import ip_address
 from pathlib import Path
+from threading import Lock
+from types import MappingProxyType
+from weakref import WeakValueDictionary
 from typing import Literal
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -26,6 +29,7 @@ import payments
 import customer
 import merchant
 import migration
+import production
 import shop
 import tickets
 
@@ -76,8 +80,7 @@ def build_scope(subset):
 BASE_ARTICLES = articles
 
 
-def refresh_store(saved, *, structured=True):
-    store = merchant.current.get()
+def build_index(store, saved, structured=True):
     store.articles = ({} if store.id else BASE_ARTICLES) | saved["articles"]
     visible = {k: v for k, v in store.articles.items() if v.get("active", True)}
     store.scopes = {
@@ -89,9 +92,66 @@ def refresh_store(saved, *, structured=True):
         commerce.legacy_catalog(store.catalog)
     store.products = {k: v for k, v in store.catalog.items() if v.get("active", True)}
     store.orders = ({} if store.id else shop.BASE_ORDERS) | saved["orders"]
+    store.remote = not store.id and saved["logistics"].get("remote", False)
+
+
+def refresh_store(saved, *, structured=True):
+    store = merchant.current.get()
+    build_index(store, saved, structured)
     if structured and (store.agent or store.customer != shop.DEMO_CUSTOMER):
         commerce.legacy_orders(store)
-    store.remote = not store.id and saved["logistics"].get("remote", False)
+
+
+class StoreIndexCache:
+    def __init__(self):
+        self._guard = Lock()
+        self._locks = WeakValueDictionary()
+        self._entries = OrderedDict()
+        self._stats = dict(hits=0, misses=0, rebuilds=0)
+
+    @property
+    def stats(self):
+        with self._guard:
+            return MappingProxyType(self._stats.copy())
+
+    def _lookup(self, path):
+        with merchant.database(path) as db:
+            version = db.execute("SELECT value FROM store_meta WHERE key='index_version'").fetchone()[0]
+        with self._guard:
+            entry = self._entries.get(path)
+            if entry and entry[0] == version:
+                self._entries.move_to_end(path)
+                self._stats["hits"] += 1
+                return version, entry[1]
+        return version, None
+
+    def load(self):
+        store = merchant.current.get()
+        path = store.db_path.resolve()
+        version, index = self._lookup(path)
+        if index is None:
+            with self._guard:
+                lock = self._locks.setdefault(path, Lock())
+            with lock:
+                version, index = self._lookup(path)
+                if index is None:
+                    index = merchant.Store(store.id)
+                    build_index(index, merchant.settings())
+                    with self._guard:
+                        self._stats["misses"] += 1
+                        self._stats["rebuilds"] += 1
+                        self._entries[path] = (version, index)
+                        self._entries.move_to_end(path)
+                        while len(self._entries) > max(1, int(os.getenv("RAG_INDEX_CACHE_MAX_STORES", "64"))):
+                            self._entries.popitem(last=False)
+        store.articles, store.scopes = index.articles, index.scopes
+        store.catalog, store.products = index.catalog, index.products
+        store.orders, store.remote = index.orders.copy(), index.remote
+        if store.agent or store.customer != shop.DEMO_CUSTOMER:
+            commerce.legacy_orders(store)
+
+
+index_cache = StoreIndexCache()
 
 
 refresh_store({"articles": {}, "products": {}, "orders": {}, "logistics": {}}, structured=False)
@@ -99,12 +159,21 @@ refresh_store({"articles": {}, "products": {}, "orders": {}, "logistics": {}}, s
 
 @asynccontextmanager
 async def lifespan(app):
-    migration.initialize()
+    production.install_filters()
+    if os.getenv("RAG_ENV") == "production":
+        errors = production.preflight("production")
+        if errors:
+            raise RuntimeError("Preflight failed: " + ", ".join(errors))
+    else:
+        migration.initialize()
     yield
 
 
 async def store_context(request: WebRequest):
     path = request.url.path
+    if path in production.PROBES:
+        yield
+        return
     requested = request.path_params.get("store_id", request.query_params.get("store_id", request.query_params.get("store")))
     if requested == "default":
         requested = ""
@@ -124,7 +193,7 @@ async def store_context(request: WebRequest):
     try:
         if not path.startswith(("/api/v1/", "/chat/updates", "/auth/", "/admin/api/conversations",
                                 "/admin/api/stores/", "/admin/api/reconciliation/")):
-            await run_in_threadpool(lambda: refresh_store(merchant.settings()))
+            await run_in_threadpool(index_cache.load)
         yield
     finally:
         merchant.current.reset(handle)
@@ -147,9 +216,19 @@ app.include_router(payments.router)
 app.include_router(after_sales.router)
 
 
+@app.get("/healthz")
+async def healthz():
+    return dict(status="ok", service="songyu-mall", schema_version=3, timestamp=migration.now())
+
+
+app.get("/readyz")(production.readiness)
+
+
 @app.middleware("http")
 async def protect_credentials(request: WebRequest, call_next):
-    if any(key.lower() in {"token", "access_token", "ticket_token"} for key in request.query_params):
+    if request.url.path in production.PROBES:
+        return await call_next(request)
+    if any(key.lower() in {"token", "access_token", "ticket_token", "password", "secret"} for key in request.query_params):
         # Uvicorn formats its access log from this scope when the response starts.
         request.scope["query_string"] = b""
         return JSONResponse({"error": {"code": "TOKEN_IN_QUERY_FORBIDDEN", "message": "禁止在网址中传递令牌",
@@ -167,8 +246,13 @@ async def protect_credentials(request: WebRequest, call_next):
     return await call_next(request)
 
 
+app.middleware("http")(production.secure_response)
+
+
 @app.exception_handler(WebError)
 async def http_error(request: WebRequest, exc):
+    if exc.status_code == 500:
+        return production.unavailable(500)
     error = exc.detail
     if not isinstance(error, dict):
         codes = {401: "TOKEN_INVALID_OR_EXPIRED", 403: "FORBIDDEN_CROSS_STORE", 404: "RESOURCE_NOT_FOUND",
@@ -559,6 +643,8 @@ def require_agent(role: str = Depends(get_role)):
 admin = APIRouter(prefix="/admin/api", dependencies=[Depends(require_agent)])
 admin.include_router(payments.admin)
 admin.include_router(after_sales.admin)
+admin.get("/stores/{store_id}/orders")(commerce.merchant_orders)
+admin.get("/stores/{store_id}/orders/{order_no}")(commerce.merchant_order)
 admin.post("/stores/{store_id}/orders/{order_no}/ship")(commerce.ship)
 admin.put("/stores/{store_id}/products/{code}")(commerce.put_product)
 admin.put("/stores/{store_id}/orders/{order_no}/logistics")(commerce.update_logistics)
@@ -575,14 +661,14 @@ def store():
 
 def publish(category, entries):
     merchant.save(category, entries)
-    refresh_store(merchant.settings())
+    index_cache.load()
     return {"saved": list(entries)}
 
 
 @admin.post("/products")
 def import_products(items: dict[str, merchant.Product]):
     with merchant.LOCK:
-        refresh_store(merchant.settings())
+        index_cache.load()
         if not 1 <= len(items) <= 100:
             raise HTTPException(422, "每次请导入 1 至 100 件商品")
         new = {}
@@ -595,7 +681,7 @@ def import_products(items: dict[str, merchant.Product]):
                 raise HTTPException(409, f"{key} 已存在，请使用编辑功能。此次未导入任何商品。")
             new[key] = item.model_dump()
         commerce.save_legacy_products(new, create=True)
-        refresh_store(merchant.settings())
+        index_cache.load()
         return {"saved": list(new)}
 
 
@@ -605,14 +691,14 @@ def edit_product(sku: str, item: merchant.Product):
         if sku not in merchant.current.get().catalog:
             raise HTTPException(404, "商品不存在")
         commerce.save_legacy_products({sku: item.model_dump()})
-        refresh_store(merchant.settings())
+        index_cache.load()
         return {"saved": [sku]}
 
 
 @admin.put("/articles/{code}")
 def edit_article(code: str, item: merchant.Article):
     with merchant.LOCK:
-        refresh_store(merchant.settings())
+        index_cache.load()
         articles = merchant.current.get().articles
         if code == "new":
             prefix = "AS" if item.visibility == "public" else "INT"

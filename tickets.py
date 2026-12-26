@@ -20,8 +20,9 @@ def _db_path(db_path: str | Path | None = None) -> Path:
 
 
 def initialize(db_path):
-    with closing(_connect(db_path)):
-        pass
+    with closing(_connect(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("PRAGMA user_version=3")
 
 
 def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:

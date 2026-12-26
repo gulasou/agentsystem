@@ -147,6 +147,7 @@ async function navigate(id) {
   for (const el of document.querySelectorAll("nav button")) el.classList.toggle("active", el.dataset.page === page);
   $("title").textContent = pages[page][0];
   $("description").textContent = pages[page][1];
+  $("duplicateNotice").hidden = page !== "ledger";
   $("content").replaceChildren();
   $("totals").hidden = true;
   $("filters").replaceChildren();
@@ -186,6 +187,8 @@ function tag(row) {
   if (page === "tickets") return statusNames[row.status];
   if (page === "conversations") return row.human ? "人工接待" : "自动接待";
   if (page === "sales" && row.status === "CANCELED") return "已撤回";
+  if (page === "ledger" && row.payment_status === "DUPLICATE_PAID_REFUNDED") return "重复实扣已退回";
+  if (page === "ledger" && row.payment_status === "DUPLICATE_PAID_PENDING_REFUND" && row.refund_status === "FAILED") return "重复实扣退回失败";
   if (page === "ledger") return row.payment_status === "FAILED" ? "支付失败" : issues[row.exception_code] || states[row.reconcile_status];
   return states[row.order_status || row.status] || row.status;
 }
@@ -463,6 +466,7 @@ const states = {
   MATCHED:"已核对", RESOLVED_REFUNDED:"已退回", EXCEPTION:"待核查", FAILED:"支付失败", SUCCEEDED:"支付成功"
 };
 const issues = {LATE_PAYMENT_ON_CANCELED_ORDER:"迟到支付待退回", PAYMENT_AMOUNT_MISMATCH:"金额不符挂账",
+  DUPLICATE_PAYMENT_ON_PAID_ORDER:"重复实扣待退回",
   REFUND_FAILED:"退款失败", ORDER_PAYMENT_MISMATCH:"订单金额不符", ORDER_PAYMENT_MISSING:"缺少支付流水"};
 const reasons = {BUYER_MIND_CHANGED:"不想要了 / 拍错了", DAMAGED:"商品破损或质量问题",
   WRONG_ITEM:"发错货 / 漏发", NOT_SHIPPED_TIMEOUT:"长时间未发货", OTHER:"其他原因"};
@@ -534,9 +538,10 @@ function tradeRows(items) {
   for (const r of items) {
     const controls = group("choices");
     const name = group("",node("strong",r.order_no),node("span",r.provider_trade_no || r.after_sale_no || "—","small"));
-    if (ledger && r.payment_status === "LATE_PAID_PENDING_REFUND" && r.refund_id) {
+    const duplicate = r.payment_status === "DUPLICATE_PAID_PENDING_REFUND";
+    if (ledger && (duplicate || r.payment_status === "LATE_PAID_PENDING_REFUND") && r.refund_id) {
       controls.append(btn("执行原路退回",() => modal("执行原路退回",[
-        node("p","确认将订单 "+r.order_no+" 的迟到款 "+money(r.refund_cents)+" 原路退回？订单将保持取消。")
+        node("p","确认将订单 "+r.order_no+(duplicate ? " 的重复实扣 " : " 的迟到款 ")+money(r.refund_cents)+" 原路退回？订单状态不变。")
       ],() => request(shopApi()+"reconciliation/refunds/"+r.refund_id+"/execute","POST",{}),"确认退回"),"plain"));
     } else if (!ledger) {
       const action = {REQUESTED:"审核申请",RETURN_IN_TRANSIT:"签收退款",REFUND_FAILED:"重试退款"}[r.status];

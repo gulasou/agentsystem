@@ -98,9 +98,10 @@ def apply(store_id: str, order_no: str, user: User, body: Application):
 
 def listing(page, status, user=None, kind=None):
     with merchant.database() as db:
-        result = page.select(db, """SELECT * FROM after_sales WHERE (? IS NULL OR customer_id=?)
-                             AND (? IS NULL OR status=?) AND (? IS NULL OR type=?)""",
-                             (user, user, status, status, kind, kind), "created_at DESC,after_sale_no DESC")
+        filters = {"store_id": store_key(), "customer_id": user, "status": status, "type": kind}
+        query = " AND ".join(name + "=?" for name, value in filters.items() if value is not None)
+        result = page.select(db, "SELECT * FROM after_sales WHERE " + query,
+                             tuple(value for value in filters.values() if value is not None), "created_at DESC,after_sale_no DESC")
         result["items"] = [sale_data(r) for r in result["items"]]
         return result
 
@@ -185,7 +186,9 @@ def refund(db, sale, order, failed):
     attempt = payments.prepare_refund(db, order, payment["txn_id"], sale["refund_cents"], number)
     transition(db, number, "REFUNDING", "MERCHANT", store_key())
     result = payments.finish_refund(db, attempt, failed)
-    if failed:
+    if result["status"] == "PENDING":
+        return
+    if result["status"] == "FAILED":
         transition(db, number, "REFUND_FAILED", "SYSTEM", "system", result["failure_reason"])
         return
     stamp = result["refunded_at"]

@@ -82,8 +82,9 @@ def initialize(store=None):
     import tickets
 
     with database(store.db_path if store else account_path()) as db:
+        db.execute("BEGIN IMMEDIATE")
         if not store:
-            db.executescript("""
+            migration.schema_statements(db, """
                 CREATE TABLE IF NOT EXISTS accounts(
                     username TEXT PRIMARY KEY, store_id TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
                     salt BLOB NOT NULL, password_hash BLOB NOT NULL
@@ -93,7 +94,7 @@ def initialize(store=None):
                 );
             """)
             migration.main_schema(db)
-        db.executescript("""
+        migration.schema_statements(db, """
             CREATE TABLE IF NOT EXISTS settings (
                 category TEXT, code TEXT, data TEXT, PRIMARY KEY(category, code)
             );
@@ -195,7 +196,8 @@ def resolve_store(token, requested):
 def settings():
     result = {"products": {}, "articles": {}, "orders": {}, "logistics": {}}
     with database() as db:
-        for row in db.execute("SELECT * FROM settings"):
+        for row in db.execute("""SELECT * FROM settings WHERE category IN
+                              ('product','products','articles','order','orders','logistics')"""):
             category = {"product": "products", "order": "orders"}.get(row["category"], row["category"])
             if category in result:
                 value = json.loads(row["data"])

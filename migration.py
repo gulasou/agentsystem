@@ -13,9 +13,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def schema_statements(db, script):
+    for statement in script.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 def main_schema(db):
-    db.executescript("""
-        BEGIN IMMEDIATE;
+    schema_statements(db, """
         CREATE TABLE IF NOT EXISTS customers (
             id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, nickname TEXT NOT NULL,
             password_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE'
@@ -48,12 +53,10 @@ def main_schema(db):
     if "revoked_at" not in columns:
         db.execute("ALTER TABLE sessions ADD COLUMN revoked_at TEXT")
     merchant.bootstrap(db)
-    db.commit()
 
 
 def store_schema(db, store_id):
-    db.executescript("""
-        BEGIN IMMEDIATE;
+    schema_statements(db, """
         CREATE TABLE IF NOT EXISTS products (
             code TEXT PRIMARY KEY, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
             unit_spec TEXT NOT NULL DEFAULT '',
@@ -176,6 +179,39 @@ def store_schema(db, store_id):
         device = order.get("legacy_device_hash") or order.get("customer", "")
         if re.fullmatch("[0-9a-f]{64}", device):
             import_order(db, store_id or "default", row["code"], order, device)
+    phase3_schema(db)
+
+
+INDEXES = (
+    "idx_products_status_updated ON products(status, updated_at DESC, code)",
+    "idx_products_status_name ON products(status, name)",
+    "idx_orders_store_cust_status_created ON orders(store_id, customer_id, status, created_at DESC)",
+    "idx_orders_store_status_created ON orders(store_id, status, created_at DESC)",
+    "idx_orders_pending_deadline ON orders(status, payment_deadline_at) WHERE status = 'PENDING_PAYMENT'",
+    "idx_orders_shipped_autoconfirm ON orders(status, auto_confirm_deadline_at) WHERE status = 'SHIPPED'",
+    "idx_after_sales_cust_status_created ON after_sales(store_id, customer_id, status, created_at DESC)",
+    "idx_after_sales_store_status_type_created ON after_sales(store_id, status, type, created_at DESC)",
+    "idx_after_sales_order_created ON after_sales(order_no, created_at DESC)",
+    "idx_ptx_store_created ON payment_transactions(store_id, created_at DESC)",
+    "idx_ptx_store_recon_created ON payment_transactions(store_id, reconcile_status, exception_code, created_at DESC)",
+    "idx_rtx_store_status_created ON refund_transactions(store_id, status, created_at DESC)",
+    "idx_settings_category ON settings(category)",
+)
+
+
+def phase3_schema(db):
+    db.execute("CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO store_meta VALUES('index_version','1',?)", (now(),))
+    for definition in INDEXES:
+        db.execute("CREATE INDEX IF NOT EXISTS " + definition)
+    for table in ("settings", "products"):
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            db.execute(f"""CREATE TRIGGER IF NOT EXISTS bump_{table}_{operation} AFTER {operation} ON {table}
+                           BEGIN UPDATE store_meta SET value=value+1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                           WHERE key='index_version'; END""")
+    db.execute("""INSERT INTO store_meta VALUES('schema_version','3',?) ON CONFLICT(key) DO UPDATE
+                  SET value='3',updated_at=excluded.updated_at WHERE value<>'3'""", (now(),))
+    db.execute("PRAGMA user_version=3")
 
 
 def cents(item):

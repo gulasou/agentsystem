@@ -3,19 +3,19 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import re
 import secrets
 import sqlite3
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field, AfterValidator
+from pydantic import BaseModel, ConfigDict, Field, BeforeValidator
 
 import merchant
 import migration
 from customer import ADDRESS_FIELDS, Page, User, fail, optional_customer, owned_address
 from migration import now
+from providers.logistics import fallback, logistics_provider
 
 router = APIRouter()
 STORE = "/api/v1/stores/{store_id}"
@@ -25,6 +25,8 @@ Status = Literal["PENDING_PAYMENT", "CANCELED", "PAID", "SHIPPED", "COMPLETED", 
 
 
 def image_path(value):
+    if not isinstance(value, str) or not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("图片路径为空或含控制字符")
     parts = urlsplit(value)
     if (value.startswith("//") or "\\" in value or any(c.isspace() for c in value)
             or (parts.scheme and (parts.scheme != "https" or not parts.hostname or parts.username))):
@@ -32,7 +34,7 @@ def image_path(value):
     return value
 
 
-Image = Annotated[str, Field(max_length=2048), AfterValidator(image_path)]
+Image = Annotated[str, Field(max_length=2048), BeforeValidator(image_path)]
 
 
 class Product(BaseModel):
@@ -119,6 +121,8 @@ def legacy_orders(store):
                 "status": row["logistics_status"] or row["status"], "carrier": row["logistics_company"] or "",
                 "tracking": row["logistics_no"] or "", "events": json.loads(row["logistics_events_json"]),
             }
+            if store.agent:
+                store.orders[row["order_no"]]["duplicate_payment"] = duplicate_payment(db, row["order_no"])
             if store.agent and row["status"] == "PAID":
                 store.orders[row["order_no"]]["address"] = json.loads(row["address_snapshot_json"])
 
@@ -193,14 +197,24 @@ def detail(db, number):
     return result
 
 
+def duplicate_payment(db, number):
+    row = db.execute("""SELECT p.txn_id,p.provider_trade_no,p.status,p.paid_cents,r.refund_id,
+                        r.status refund_status,r.provider_refund_no,r.refunded_at
+                        FROM payment_transactions p JOIN refund_transactions r ON r.payment_txn_id=p.txn_id
+                        WHERE p.order_no=? AND r.trigger_source='SYSTEM_DUPLICATE_PAYMENT'
+                        ORDER BY p.status,p.rowid DESC LIMIT 1""", (number,)).fetchone()
+    return dict(row) if row else None
+
+
 def add_progress(db, result):
     number = result["order_no"]
     sale = db.execute("""SELECT after_sale_no,type,status,merchant_reject_reason,refund_cents FROM after_sales
-                         WHERE order_no=? ORDER BY rowid DESC LIMIT 1""", (number,)).fetchone()
+                         WHERE order_no=? ORDER BY created_at DESC,rowid DESC LIMIT 1""", (number,)).fetchone()
     late = db.execute("""SELECT status,paid_cents FROM payment_transactions WHERE order_no=?
                          AND status LIKE 'LATE_PAID_%' ORDER BY status,rowid DESC LIMIT 1""", (number,)).fetchone()
     result["after_sale"] = dict(sale) if sale else None
     result["late_payment"] = dict(late) if late else None
+    result["duplicate_payment"] = duplicate_payment(db, number)
 
 
 def audit(db, number, previous, status, actor, user, reason, stamp):
@@ -323,11 +337,15 @@ def complete(db, number, user=None):
 
 
 def expire(db, user, number=None):
-    rows = db.execute("""SELECT order_no,customer_id,status FROM orders WHERE (? IS NULL OR customer_id=?)
-                         AND (? IS NULL OR order_no=?) AND (
-                         (status='PENDING_PAYMENT' AND julianday(payment_deadline_at)<=julianday('now')) OR
-                         (status='SHIPPED' AND julianday(auto_confirm_deadline_at)<=julianday('now')))""",
-                      (user, user, number, number)).fetchall()
+    rows = []
+    stamp = now()
+    for state, deadline in (("PENDING_PAYMENT", "payment_deadline_at"), ("SHIPPED", "auto_confirm_deadline_at")):
+        query = f"SELECT order_no,customer_id,status FROM orders WHERE status='{state}' AND {deadline}<=?"
+        if number:
+            query += " AND order_no=?"
+        if user:
+            query += " AND customer_id=?"
+        rows.extend(db.execute(query, tuple(value for value in (stamp, number, user) if value)))
     for row in rows:
         if row["status"] == "SHIPPED":
             complete(db, row["order_no"])
@@ -362,6 +380,14 @@ def check_order(db, number, user):
 
 @router.get(STORE + "/orders")
 def orders(store_id: str, user: User, status: Status | None = None, page: Page = Depends()):
+    return list_orders(user, status, page)
+
+
+def merchant_orders(store_id: str, status: Status | None = None, page: Page = Depends()):
+    return list_orders(None, status, page)
+
+
+def list_orders(user, status, page):
     with merchant.database() as db:
         db.execute("BEGIN IMMEDIATE")
         expire(db, user)
@@ -370,9 +396,9 @@ def orders(store_id: str, user: User, status: Status | None = None, page: Page =
                            paid_amount_cents,refunded_amount_cents,auto_confirm_deadline_at,after_sale_deadline_at,
                            paid_at,shipped_at,completed_at,refunded_at,payment_exception_flag,logistics_status,
                            (SELECT group_concat(product_name_snapshot || ' × ' || qty,'、') FROM order_items i
-                            WHERE i.order_no=orders.order_no) AS name FROM orders WHERE store_id=? AND
-                           customer_id=? AND (? IS NULL OR status=?)""",
-                           (store_key(), user, status, status), "created_at DESC,order_no DESC")
+                            WHERE i.order_no=orders.order_no) AS name FROM orders WHERE store_id=?"""
+                           + (" AND customer_id=?" if user else "") + (" AND status=?" if status else ""),
+                           tuple(value for value in (store_key(), user, status) if value), "created_at DESC,order_no DESC")
         for row in result["items"]:
             add_progress(db, row)
         return result
@@ -384,7 +410,20 @@ def order(store_id: str, user: User, order_no: str):
         db.execute("BEGIN IMMEDIATE")
         check_order(db, order_no, user)
         expire(db, user, order_no)
-        return detail(db, order_no)
+        result = detail(db, order_no)
+    return with_tracks(result)
+
+
+def merchant_order(store_id: str, order_no: str):
+    with locked_order(order_no) as (db, row):
+        result = detail(db, order_no)
+    return with_tracks(result)
+
+
+def with_tracks(result):
+    if result["logistics_no"]:
+        result.update(tracks(result))
+    return result
 
 
 class Cancel(BaseModel):
@@ -424,8 +463,7 @@ class Logistics(Shipment):
 
 
 def validate_tracking(company, tracking):
-    if not 2 <= len(company) <= 40 or not re.fullmatch(r"[A-Za-z0-9-]{6,40}", tracking):
-        fail(422, "INVALID_LOGISTICS_INFO", "承运商需 2–40 字，运单号需 6–40 位字母、数字或连字符")
+    logistics_provider().validate_waybill(company, tracking)
 
 
 def require_state(row, *allowed):
@@ -478,9 +516,17 @@ def logistics(store_id: str, order_no: str, user: User):
     with locked_order(order_no, user) as (db, row):
         result = {k: row[k] for k in ("order_no", "status", "logistics_company", "logistics_no",
                                       "logistics_status", "shipped_at", "auto_confirm_deadline_at")}
-        result["events"] = [dict(r) for r in db.execute("""SELECT * FROM order_shipment_events
-                            WHERE order_no=? ORDER BY occurred_at DESC,id DESC""", (order_no,))]
-        return result
+    return result | tracks(result)
+
+
+def tracks(result):
+    with merchant.database() as db:
+        events = [dict(row) for row in db.execute("""SELECT * FROM order_shipment_events
+                      WHERE order_no=? ORDER BY occurred_at DESC,id DESC""", (result["order_no"],))]
+    try:
+        return logistics_provider().query_tracks(result["logistics_company"], result["logistics_no"], events)
+    except Exception:
+        return fallback(events)
 
 
 @router.post(STORE + "/orders/{order_no}/confirm-receipt")
