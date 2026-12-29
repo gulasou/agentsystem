@@ -50,7 +50,10 @@ public class MainActivity extends Activity {
     JSONArray orders = new JSONArray();
     int tab, lastReply;
     boolean offline = true, loading, sending, placing;
-    LinearLayout root, page;
+    LinearLayout root, page, warning;
+    Api.Failure problem;
+    Runnable retryPage;
+    boolean retrying, refreshingPage;
     ScrollView scroll;
     EditText input;
 
@@ -67,7 +70,7 @@ public class MainActivity extends Activity {
     final List<JSONObject> addresses = new ArrayList<>();
     final Set<String> changed = new HashSet<>();
     JSONObject user, order, editing, selected, preview;
-    String screen = "", resume = "", status = "", problem = "", addressId = "", expiredNumber = "", bearer = "";
+    String screen = "", resume = "", status = "", addressId = "", expiredNumber = "", bearer = "";
     int navigation, orderPage, claimed;
     boolean choosing, register, busy, more, reading;
     TextView timer;
@@ -108,7 +111,8 @@ public class MainActivity extends Activity {
     }
 
     void openStore(String store) {
-        api = new Api(bearer, store);
+        String base = ServiceUrl.SWITCH ? prefs.getString(ServiceUrl.KEY, BuildConfig.API_BASE_URL) : BuildConfig.API_BASE_URL;
+        api = new Api(bearer, store, base);
         prefs.edit().putString("store", store).apply();
         name = store.isEmpty() ? "松屿生活" : "店铺";
         resetPrivate();
@@ -146,7 +150,10 @@ public class MainActivity extends Activity {
         order = editing = selected = preview = null;
         p2.reset();
         placing = sending = loading = busy = reading = choosing = false;
-        conversation = status = problem = "";
+        conversation = status = "";
+        retryPage = null;
+        retrying = refreshingPage = false;
+        problem = null;
         product = follow = pending = ticketId = null;
         ticketToken = "";
         lastReply = claimed = 0;
@@ -178,8 +185,7 @@ public class MainActivity extends Activity {
                 JSONObject response = source.call(method, path, body, token);
                 handler.post(() -> { if (api == source) done.accept(response); });
             } catch (IOException | JSONException e) {
-                Api.Failure failure = e instanceof Api.Failure f ? f :
-                        new Api.Failure(0, json("message", "无法连接商城，请检查连接后重试"));
+                Api.Failure failure = Api.Failure.from(e);
                 handler.post(() -> {
                     if (api != source) return;
                     if (failure.status == 401 && path.equals(CUSTOMER + "/logout")) { logout(); return; }
@@ -188,7 +194,7 @@ public class MainActivity extends Activity {
                         String target = screen.equals(EDIT) ? ADDR : screen.equals(ORDER) ? "" : screen;
                         boolean picking = choosing;
                         clearSession();
-                        api = new Api("", source.store);
+                        api = new Api("", source.store, source.baseUrl);
                         restoreCart();
                         choosing = picking;
                         toast("登录已失效，请重新登录");
@@ -200,6 +206,12 @@ public class MainActivity extends Activity {
     }
 
     void error(Api.Failure failure) { toast(Phase2Tokens.errorMessage(failure)); }
+
+    void error(Api.Failure failure, Runnable retry) {
+        NetworkIssue issue = NetworkIssue.from(failure);
+        if (issue == null) error(failure);
+        else issue.banner(this, retry);
+    }
 
     // Accumulate small address books and the local searchable catalog before replacing the current view.
     void pages(String path, int number, List<JSONObject> rows, Consumer<List<JSONObject>> done,
@@ -219,8 +231,10 @@ public class MainActivity extends Activity {
         Consumer<Api.Failure> failed = e -> {
             loading = false;
             offline = true;
-            if (screen.isEmpty() || screen.equals(PRODUCT)) render();
-            error(e);
+            if (screen.isEmpty() || screen.equals(PRODUCT)) {
+                render();
+                error(e, this::refresh);
+            }
         };
         request("/mall", null, data -> {
             name = data.optString("name");
@@ -379,7 +393,7 @@ public class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
-        return busy || super.dispatchTouchEvent(event);
+        return busy || (reading && refreshingPage) || super.dispatchTouchEvent(event);
     }
 
     static String money(long cents) { return String.format(Locale.ROOT, "¥%d.%02d", cents / 100, cents % 100); }
@@ -403,18 +417,20 @@ public class MainActivity extends Activity {
 
     void show(String next) {
         navigation++;
-        reading = false;
-        problem = "";
+        reading = refreshingPage = false;
+        problem = null;
         screen = next;
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         render();
     }
 
     void render() {
+        refreshingPage = false;
         if (tick != null) handler.removeCallbacks(tick);
         String draft = input == null ? "" : input.getText().toString();
         input = null;
         root.removeAllViews();
+        warning = null;
         LinearLayout top = box(true, 14);
         root.addView(top, MATCH_PARENT, WRAP_CONTENT);
         if (!screen.isEmpty()) {
@@ -440,7 +456,9 @@ public class MainActivity extends Activity {
             if (user != null) account.setContentDescription("账号");
             top.addView(account);
         } else if (screen.isEmpty() && tab == 1) top.addView(button("刷新", false, this::refresh));
-        else if (screen.equals(ORDER)) top.addView(button("刷新", false, () -> loadOrder(order.optString("order_no"))));
+        else if (ServiceUrl.SWITCH && screen.equals(DebugEnvScreen.TITLE)) top.addView(Phase2Ui.sandboxBadge(this, "DEBUG"));
+        else if (screen.equals(ORDER) && order != null && !reading && problem == null)
+            top.addView(button("刷新", false, () -> loadOrder(order.optString("order_no"))));
         else if (screen.equals(LogisticsScreen.LOGISTICS) && p2.logistics != null)
             top.addView(button("刷新", false, () -> LogisticsScreen.open(this, p2.logistics.optString("order_no"))));
         else if (screen.equals(AfterSaleScreens.AFTER_SALE_DETAIL) && p2.afterSale != null)
@@ -456,27 +474,25 @@ public class MainActivity extends Activity {
         page = box(false, 16);
         page.setPadding(dp(16), 0, dp(16), dp(16));
         scroll.addView(page, MATCH_PARENT, WRAP_CONTENT);
-        if (offline && screen.isEmpty()) {
+        if (offline && screen.isEmpty() && problem == null && !reading) {
             page.addView(button(loading ? "正在加载…" : "离线预览  ·  点击重连电脑端服务", false, this::refresh));
             gap(page, 14);
         }
         if (reading) {
             page.addView(new ProgressBar(this), dp(32), dp(32));
-            page.addView(label("正在加载…", 14, MUTED, false));
-        } else if (!problem.isEmpty()) {
-            card().addView(label(problem, 15, RED, true));
-            page.addView(button("重新加载", true, () -> {
-                if (screen.equals(ADDR) || screen.equals(CHECKOUT)) loadAddresses(screen);
-                else if (screen.equals(ORDER)) loadOrder(order.optString("order_no"));
-                else if (screen.equals(LogisticsScreen.LOGISTICS) && order != null)
-                    LogisticsScreen.open(this, order.optString("order_no"));
-                else if (screen.equals(AfterSaleScreens.AFTER_SALE_DETAIL) && p2.afterSale != null)
-                    AfterSaleScreens.openDetail(this, p2.afterSale.optString("after_sale_no"), false);
-                else loadOrders(1);
-            }));
+            page.addView(label(retrying ? "重试中…" : "正在加载…", 14, MUTED, false));
+            retrying = false;
+        } else if (problem != null) {
+            NetworkIssue issue = NetworkIssue.from(problem);
+            if (issue != null) issue.page(this, () -> { retrying = true; retryPage.run(); });
+            else {
+                card().addView(label(Phase2Tokens.errorMessage(problem), 15, RED, true));
+                page.addView(button("重新加载", true, retryPage));
+            }
         } else switch (screen) {
             case LOGIN -> auth();
             case ACCOUNT -> account();
+            case DebugEnvScreen.TITLE -> { if (ServiceUrl.SWITCH) new DebugEnvScreen(this).render(); }
             case ADDR -> addressList();
             case EDIT -> addressForm();
             case PRODUCT -> details();
@@ -555,6 +571,14 @@ public class MainActivity extends Activity {
         return v;
     }
 
+    static void watch(EditText field, Consumer<String> changed) {
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+            public void onTextChanged(CharSequence text, int start, int before, int count) {}
+            public void afterTextChanged(android.text.Editable text) { changed.accept(text.toString()); }
+        });
+    }
+
     boolean invalid(EditText v, String reason) {
         TextView error = (TextView) v.getTag();
         error.setText(reason);
@@ -624,8 +648,11 @@ public class MainActivity extends Activity {
                 phone.setEnabled(true);
                 password.setEnabled(true);
                 if (repeat != null) repeat.setEnabled(true);
-                issue.setText(e.getMessage());
-                issue.setVisibility(View.VISIBLE);
+                if (NetworkIssue.from(e) != null) error(e, submit::performClick);
+                else {
+                    issue.setText(Phase2Tokens.errorMessage(e));
+                    issue.setVisibility(View.VISIBLE);
+                }
             });
         });
         page.addView(button("暂不登录，先逛逛", false, () -> go(0)));
@@ -638,7 +665,7 @@ public class MainActivity extends Activity {
         resetPrivate();
         user = session.optJSONObject("customer");
         bearer = session.optString("access_token");
-        api = new Api(bearer, store);
+        api = new Api(bearer, store, api.baseUrl);
         SharedPreferences.Editor edit = prefs.edit().putString("session", session.toString());
         restoreCart();
         for (String sku : guest.keySet()) {
@@ -673,6 +700,7 @@ public class MainActivity extends Activity {
         exit.setTextColor(RED);
         outline(exit, WHITE, 0xffefc6bf, 22);
         page.addView(exit);
+        if (ServiceUrl.SWITCH) DebugEnvScreen.entry(this);
     }
 
     void logout() {
@@ -696,9 +724,9 @@ public class MainActivity extends Activity {
         if (user == null || !prefs.getString("customer", "").matches("[0-9a-f]{32}")) return;
         request(PREVIEW, null, data -> {
             preview = data;
-            if (!busy && (screen.equals(ACCOUNT) || (screen.isEmpty() && tab == 2))) render();
+            if (!busy && !reading && (screen.equals(ACCOUNT) || (screen.isEmpty() && tab == 2))) render();
             if (prompt && data.optInt("count") > 0) claimDialog();
-        }, e -> { if (screen.equals(ACCOUNT)) error(e); });
+        }, e -> { if (screen.equals(ACCOUNT)) error(e, () -> preview(prompt)); });
     }
 
     void claimBar() {
@@ -759,18 +787,31 @@ public class MainActivity extends Activity {
         });
     }
 
+    int beginPage(String target, Runnable retry, boolean cached) {
+        refreshingPage = cached && screen.equals(target) && problem == null && !reading;
+        retryPage = retry;
+        screen = target;
+        reading = true;
+        problem = null;
+        int current = ++navigation;
+        if (!refreshingPage) render();
+        return current;
+    }
+
     void failedPage(Api.Failure failure) {
         reading = busy = false;
-        problem = failure.getMessage();
+        if (refreshingPage && NetworkIssue.from(failure) != null) {
+            refreshingPage = false;
+            error(failure, retryPage);
+            return;
+        }
+        problem = failure;
+        if (retryPage == null) retryPage = () -> loadOrders(1);
         render();
     }
 
     void loadAddresses(String target) {
-        screen = target;
-        int current = ++navigation;
-        reading = true;
-        problem = "";
-        render();
+        int current = beginPage(target, () -> loadAddresses(target), !addresses.isEmpty());
         pages(ADDRESSES, 1, new ArrayList<>(), rows -> {
             if (navigation != current) return;
             reading = false;
@@ -927,7 +968,7 @@ public class MainActivity extends Activity {
                     if (invalidFields != null) for (int j = 0; j < invalidFields.length(); j++)
                         if (keys[i].equals(invalidFields.optString(j))) invalid(fields[i], hints[i]);
                 }
-                error(e);
+                error(e, save::performClick);
             });
         });
     }
@@ -1040,7 +1081,7 @@ public class MainActivity extends Activity {
         }, e -> {
             if (current != navigation) return;
             if (e.status == 404) { products.remove(sku); go(0); }
-            error(e);
+            error(e, () -> openProduct(sku));
         });
     }
 
@@ -1324,7 +1365,12 @@ public class MainActivity extends Activity {
             refresh();
         }, e -> {
             placing = busy = false;
-            String title = e.getMessage(), message = "", button = "我知道了";
+            if (NetworkIssue.from(e) != null) {
+                render();
+                error(e, this::checkout);
+                return;
+            }
+            String title = Phase2Tokens.errorMessage(e), message = "", button = "我知道了";
             String sku = e.details.optString("product_code");
             switch (e.code) {
                 case "PRICE_CHANGED" -> {
@@ -1359,7 +1405,7 @@ public class MainActivity extends Activity {
 
     String statusName(String code) {
         int i = Arrays.asList(STATES).indexOf(code);
-        return i < 0 ? code : STATE_NAMES[i];
+        return i < 0 ? "订单状态待确认" : STATE_NAMES[i];
     }
 
     String localTime(String utc) {
@@ -1368,11 +1414,8 @@ public class MainActivity extends Activity {
     }
 
     void loadOrders(int number) {
-        int current = ++navigation;
-        reading = true;
-        problem = "";
         int y = number == 1 ? 0 : scroll.getScrollY();
-        render();
+        int current = beginPage("", () -> loadOrders(number), orders.length() > 0);
         request(api.shop + "/orders?page=" + number + "&page_size=20" + (status.isEmpty() ? "" : "&status=" + status),
                 null, data -> {
             if (current != navigation) return;
@@ -1421,6 +1464,7 @@ public class MainActivity extends Activity {
             String badgeTitle = "AFTER_SALE_OPEN".equals(state) ? Phase2Tokens.afterSaleStatusTitle(asStatus) : statusName(state);
             row.addView(Phase2Ui.badge(this, badgeTitle, colors[0], colors[1], colors[2]));
             card.addView(row);
+            OrderDetailScreen.duplicatePayment(this, entry, card);
             if ("CANCELED".equals(state) && !lpStatus.isEmpty()) {
                 boolean refunded = "LATE_PAID_REFUNDED".equals(lpStatus);
                 card.addView(Phase2Ui.badge(this, refunded ? "迟到支付已退回" : "迟到支付待退回",
@@ -1439,11 +1483,7 @@ public class MainActivity extends Activity {
 
     void loadOrder(String number) {
         if (busy) return;
-        int current = ++navigation;
-        screen = ORDER;
-        reading = true;
-        problem = "";
-        render();
+        int current = beginPage(ORDER, () -> loadOrder(number), order != null && number.equals(order.optString("order_no")));
         request(api.shop + "/orders/" + android.net.Uri.encode(number), null, data -> {
             if (navigation != current) return;
             reading = false;
@@ -1542,7 +1582,7 @@ public class MainActivity extends Activity {
             if (tab == 3) { render(); poll(); }
         }, reason -> {
             sending = false;
-            messages.add(json("text", "发送失败，" + reason.getMessage()));
+            messages.add(json("text", "发送失败，" + Phase2Tokens.errorMessage(reason)));
             if (tab == 3) render();
         });
     }
@@ -1632,7 +1672,7 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (busy) return;
+        if (busy || (reading && refreshingPage)) return;
         switch (screen) {
             case EDIT -> show(ADDR);
             case ADDR -> { if (choosing) loadAddresses(CHECKOUT); else show(ACCOUNT); }
@@ -1649,6 +1689,7 @@ public class MainActivity extends Activity {
                 if (!no.isEmpty()) loadOrder(no);
                 else go(2);
             }
+            case DebugEnvScreen.TITLE -> show(ACCOUNT);
             case ACCOUNT, LOGIN -> go(tab);
             default -> { if (tab != 0 || !screen.isEmpty()) go(0); else super.onBackPressed(); }
         }

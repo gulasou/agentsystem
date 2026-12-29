@@ -73,6 +73,10 @@ final class Phase2TestSupport {
                 "address_snapshot", addr, "items", items, "logistics_events", new JSONArray());
     }
 
+    static String baseUrl() {
+        return "http://127.0.0.1:" + Integer.parseInt(System.getenv("MALL_PORT"));
+    }
+
     static String adminLogin() throws Exception {
         String pwd = System.getenv("MALL_ADMIN_PASSWORD");
         assertNotNull("MALL_ADMIN_PASSWORD missing", pwd);
@@ -85,7 +89,7 @@ final class Phase2TestSupport {
     }
 
     static JSONObject httpJson(String method, String path, JSONObject body, String token) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(Api.host + path).openConnection();
+        HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl() + path).openConnection();
         conn.setRequestMethod(method);
         if (token != null && !token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
         if (body != null) {
@@ -119,7 +123,7 @@ final class Phase2TestSupport {
         byte[] digest = mac.doFinal(raw);
         StringBuilder hex = new StringBuilder();
         for (byte b : digest) hex.append(String.format("%02x", b));
-        HttpURLConnection conn = (HttpURLConnection) new URL(Api.host + "/api/v1/payments/sandbox/webhook").openConnection();
+        HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl() + "/api/v1/payments/sandbox/webhook").openConnection();
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");

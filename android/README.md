@@ -1,6 +1,6 @@
 # 松屿商城 · Android 本地联调版
 
-原生 Java，支持 Android 8.0 及以上。App 只访问手机本机的 8075 端口，通过 USB 转发到电脑。商家商品、知识库、会话、物流与工单沿用项目根目录的 FastAPI 服务和数据库。请只使用演示数据。
+原生 Java，支持 Android 8.0 及以上。Debug 默认访问手机本机的 8075 端口，通过 USB 转发到电脑。商家商品、知识库、会话、物流与工单沿用项目根目录的 FastAPI 服务和数据库。请只使用演示数据。
 
 ## 在这台电脑上运行
 
@@ -18,7 +18,7 @@
 
 ## 重新构建与测试
 
-在项目根目录用 PowerShell 运行。安卓联调测试需要先停止占用 8075 的商城服务，测试会临时启动独立数据库和客服进程，完成后自动关闭。首次运行需要联网获取测试依赖。
+在项目根目录用 PowerShell 运行。联调使用临时双库、随机回环端口与沙箱密钥，完成后自动停服。首次运行需要联网获取测试依赖。
 
 ```powershell
 $env:JAVA_HOME = 'D:\AndroidBuildTools\jdk-21'
@@ -29,4 +29,10 @@ $env:GRADLE_USER_HOME = 'D:\AndroidBuildTools\gradle-home'
 .\.venv\Scripts\python.exe -X utf8 -B android\check.py
 ```
 
-界面测试由 Robolectric 运行，截图保存在 `app/build`。直接运行 Gradle 单元测试会跳过需要临时服务的用例。
+界面测试由 Robolectric 运行，三期截图保存在 `android/app/build/phase3-screenshots`。直接运行 Gradle 单元测试会跳过需要临时服务的用例。
+
+## 服务地址与发布门禁
+
+- Debug 默认 `http://127.0.0.1:8075`，可通过 `MALL_DEBUG_BASE_URL` 覆盖。账号与设置 → 开发者环境可检测存活与就绪状态；保存或恢复默认会清空本机账号、购物车和会话。明文仅允许 127.0.0.1、10.0.2.2、localhost。
+- Release 必须设置 `MALL_API_BASE_URL`，仅允许公网 HTTPS 地址、系统 CA，无调试入口。两个变量均按 Gradle 命令行 `-P`、`gradle.properties`、同名环境变量的顺序读取。
+- 构建验证示例：`.\android\gradlew.bat -p android "-PMALL_API_BASE_URL=https://api.songyu.example" verifyReleaseApiBaseUrl assembleRelease testReleaseUnitTest --tests "*acP3Ui01*"`。示例域名不提供实际服务，生成的 Release APK 未签名。

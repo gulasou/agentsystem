@@ -29,9 +29,48 @@ final class OrderDetailScreen {
         boolean windowExpired = Phase2Tokens.isAfterSaleWindowExpired(order, System.currentTimeMillis());
 
         renderBanner(a, order, state, number, asStatus, asType, lpStatus, lpCents, hasLate, windowExpired);
+        duplicatePayment(a, order, null);
         renderContextCards(a, order, state, number, as, asStatus, asNo, lpStatus, lpCents, hasLate);
         renderBodyCards(a, order, state, number);
         renderStickyActions(a, order, state, number, asStatus, asNo, hasLate, windowExpired);
+    }
+
+    static void duplicatePayment(MainActivity activity, JSONObject order, LinearLayout listCard) {
+        JSONObject duplicate = order.optJSONObject("duplicate_payment");
+        if (duplicate == null || "CANCELED".equals(order.optString("status"))) return;
+        boolean refunded = "DUPLICATE_PAID_REFUNDED".equals(duplicate.optString("status"));
+        if (!refunded && !"DUPLICATE_PAID_PENDING_REFUND".equals(duplicate.optString("status"))) return;
+        int background = refunded ? Phase2Tokens.DONE_BG : AMBER;
+        int border = refunded ? Phase2Tokens.DONE_BORDER : Phase2Tokens.HOLD_BORDER;
+        int color = refunded ? Phase2Tokens.DONE_FG : WARN;
+        if (listCard != null) {
+            listCard.addView(Phase2Ui.badge(activity, refunded ? "重复扣款已原路退回" : "重复扣款原路退回中",
+                    background, border, color), WRAP_CONTENT, WRAP_CONTENT);
+            return;
+        }
+        LinearLayout card = activity.card(), row = activity.box(true, 0);
+        activity.outline(card, background, border, 14);
+        card.setPadding(activity.dp(14), activity.dp(12), activity.dp(14), activity.dp(12));
+        row.addView(activity.label(refunded ? "✓" : "●", refunded ? 14 : 10, color, true));
+        activity.gap(row, 6);
+        activity.flex(row, activity.label(refunded ? "重复扣款已原路退回" : "检测到重复扣款 · 已安排原路退回", 13, color, true));
+        TextView badge = Phase2Ui.badge(activity, "原订单正常有效", refunded ? WHITE : Phase2Tokens.DONE_BG,
+                Phase2Tokens.DONE_BORDER, Phase2Tokens.DONE_FG);
+        badge.setTextSize(11);
+        row.addView(badge);
+        card.addView(row);
+        String amount = money(duplicate.optLong("paid_cents"));
+        String time = Phase2Tokens.str(duplicate, "refunded_at");
+        String text = refunded ? "原订单正常有效；多扣款项 " + amount + (time.isEmpty() ? " 已" : " 已于 " + activity.localTime(time))
+                + " 原路退回至原支付账户。" : "原订单正常有效，将按计划为您履约，不受影响；重复实扣的 " + amount
+                + " 已自动登记并安排原路退回原支付账户，预计 1–3 个工作日到账。";
+        TextView description = activity.label(text, 12, refunded ? Phase2Tokens.DONE_SUB : 0xff6b4a1a, false);
+        description.setLineSpacing(0, 1.45f);
+        card.addView(description);
+        String number = Phase2Tokens.str(duplicate, refunded ? "provider_refund_no" : "provider_trade_no");
+        if (number.isEmpty()) number = Phase2Tokens.str(duplicate, refunded ? "refund_id" : "txn_id");
+        Phase2Ui.receipt(activity, card, refunded ? "退款流水号" : "重复扣款号", number,
+                refunded ? "复制退款号" : "复制单号", refunded);
     }
 
     static void renderBanner(MainActivity a, JSONObject order, String state, String number,

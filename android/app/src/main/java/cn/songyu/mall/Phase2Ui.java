@@ -2,7 +2,6 @@ package cn.songyu.mall;
 
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -85,6 +84,26 @@ final class Phase2Ui {
         return v;
     }
 
+    static void receipt(MainActivity activity, LinearLayout card, String label, String number, String action, boolean refunded) {
+        int color = refunded ? Phase2Tokens.DONE_FG : MainActivity.WARN;
+        int border = refunded ? Phase2Tokens.DONE_BORDER : Phase2Tokens.HOLD_BORDER;
+        activity.gap(card, 8);
+        activity.divider(card, border);
+        activity.gap(card, 8);
+        LinearLayout row = activity.box(true, 0);
+        activity.flex(row, activity.label(label, 12, color, true));
+        TextView copy = copyPill(activity, action, label, number, label + "已复制");
+        activity.outline(copy, MainActivity.WHITE, border, 16);
+        copy.setTextColor(color);
+        copy.setTextSize(11);
+        row.addView(copy, WRAP_CONTENT, activity.dp(24));
+        card.addView(row);
+        TextView value = activity.label(number, 12, color, false);
+        value.setTypeface(android.graphics.Typeface.MONOSPACE);
+        card.addView(value);
+        if (!refunded) card.addView(activity.label("状态：原路退回处理中", 11, Phase2Tokens.HOLD_SUB, false));
+    }
+
     static void timelineRow(MainActivity a, LinearLayout parent, String title, String desc, String time,
                             int dotColor, int haloColor, boolean active, boolean hollow, boolean last) {
         LinearLayout row = a.box(true, 0);
@@ -97,35 +116,36 @@ final class Phase2Ui {
             a.round(halo, haloColor, 9);
             nodeWrap.addView(halo, new FrameLayout.LayoutParams(a.dp(18), a.dp(18), Gravity.CENTER));
         }
-        View dot = new View(a);
-        int dotSize = a.dp(active ? 10 : 8);
+        boolean complete = dotColor == Phase2Tokens.DONE_FG && !active && !hollow;
+        TextView dot = a.label(complete ? "✓" : "", 10, MainActivity.WHITE, true);
+        dot.setPadding(0, 0, 0, 0);
+        dot.setGravity(Gravity.CENTER);
+        int dotSize = a.dp(complete ? 14 : active ? 10 : 8);
         if (hollow) a.outline(dot, MainActivity.WHITE, dotColor, 5);
-        else a.round(dot, dotColor, 5);
+        else a.round(dot, dotColor, 7);
         nodeWrap.addView(dot, new FrameLayout.LayoutParams(dotSize, dotSize, Gravity.CENTER));
         rail.addView(nodeWrap, a.dp(22), a.dp(20));
         if (!last) {
-            View line = new View(a);
-            if (hollow) {
-                GradientDrawable gd = new GradientDrawable();
-                gd.setShape(GradientDrawable.RECTANGLE);
-                gd.setColor(0x00000000);
-                gd.setStroke(a.dp(1), Phase2Tokens.TIMELINE_LINE, a.dp(3), a.dp(3));
-                line.setBackground(gd);
-            } else {
-                line.setBackgroundColor(Phase2Tokens.TIMELINE_LINE);
-            }
-            rail.addView(line, new LinearLayout.LayoutParams(a.dp(2), a.dp(42)));
+            View line = new View(a) {
+                final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                @Override protected void onDraw(android.graphics.Canvas canvas) {
+                    paint.setColor(complete ? Phase2Tokens.DONE_BORDER : Phase2Tokens.TIMELINE_LINE);
+                    paint.setStrokeWidth(a.dp(3) / 2f);
+                    canvas.drawLine(getWidth() / 2f, 0, getWidth() / 2f, getHeight(), paint);
+                }
+            };
+            rail.addView(line, a.dp(22), a.dp(title.isEmpty() ? 42 : 36));
         }
         row.addView(rail, a.dp(22), WRAP_CONTENT);
         a.gap(row, 10);
         LinearLayout content = a.box(false, 0);
         if (!title.isEmpty()) {
             content.addView(a.label(title, active ? 14 : 13,
-                    hollow ? Phase2Tokens.TIMELINE_IDLE : active ? MainActivity.INK : MainActivity.MUTED, active));
+                    hollow ? Phase2Tokens.TIMELINE_IDLE : complete ? dotColor : active ? MainActivity.INK : MainActivity.MUTED, active || complete));
         }
         if (!desc.isEmpty()) {
-            content.addView(a.label(desc, active && title.isEmpty() ? 14 : 13,
-                    hollow ? Phase2Tokens.TIMELINE_IDLE : active ? MainActivity.INK : MainActivity.MUTED,
+            content.addView(a.label(desc, title.isEmpty() ? (active ? 14 : 13) : 12,
+                    hollow ? Phase2Tokens.TIMELINE_IDLE : active && !title.isEmpty() ? dotColor : active ? MainActivity.INK : MainActivity.MUTED,
                     active && title.isEmpty()));
         }
         if (!time.isEmpty()) {
@@ -133,7 +153,7 @@ final class Phase2Ui {
             tv.setFontFeatureSettings("tnum");
             content.addView(tv);
         }
-        content.setPadding(0, 0, 0, last ? 0 : a.dp(14));
+        content.setPadding(0, 0, 0, last ? 0 : a.dp(title.isEmpty() ? 14 : 6));
         a.flex(row, content);
         parent.addView(row, MATCH_PARENT, WRAP_CONTENT);
     }

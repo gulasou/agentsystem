@@ -4,6 +4,7 @@ import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -32,12 +33,9 @@ final class AfterSaleScreens {
 
     static void openDetail(MainActivity a, String afterSaleNo, boolean focusReturn) {
         if (a.busy || afterSaleNo == null || afterSaleNo.isEmpty()) return;
-        int current = ++a.navigation;
-        a.screen = AFTER_SALE_DETAIL;
-        a.reading = true;
-        a.problem = "";
         a.p2.focusReturnForm = focusReturn;
-        a.render();
+        int current = a.beginPage(AFTER_SALE_DETAIL, () -> openDetail(a, afterSaleNo, focusReturn),
+                afterSaleNo.equals(Phase2Tokens.str(a.p2.afterSale, "after_sale_no")));
         a.request(a.api.shop + "/after-sales/" + android.net.Uri.encode(afterSaleNo), null, data -> {
             if (a.navigation != current) return;
             a.reading = false;
@@ -99,6 +97,18 @@ final class AfterSaleScreens {
                 !refundOnlyLocked, !refundOnlyLocked), new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1));
         typeCard.addView(pair);
 
+        LinearLayout amountCard = a.card();
+        a.outline(amountCard, Phase2Tokens.READONLY_BG, Phase2Tokens.READONLY_BORDER, 14);
+        LinearLayout amtRow = a.box(true, 0);
+        LinearLayout amtLeft = a.box(false, 0);
+        amtLeft.addView(a.label("退款金额", 14, INK, true));
+        amtLeft.addView(Phase2Ui.badge(a, "系统核算 · 不可修改", Phase2Tokens.REFUND_BG, Phase2Tokens.REFUND_BORDER, Phase2Tokens.REFUND_FG),
+                WRAP_CONTENT, WRAP_CONTENT);
+        a.flex(amtRow, amtLeft);
+        amtRow.addView(a.amount(payable, 20, false));
+        amountCard.addView(amtRow);
+        amountCard.addView(a.label("按订单实付金额原路退回至原支付账户，系统自动核算不可手动修改", 12, MUTED, false));
+
         LinearLayout reasonCard = a.card();
         reasonCard.addView(a.label("申请原因 *", 14, INK, true));
         a.gap(reasonCard, 8);
@@ -128,18 +138,28 @@ final class AfterSaleScreens {
         desc.setHintTextColor(FAINT);
         desc.setGravity(Gravity.TOP);
         desc.setFilters(new InputFilter[]{new InputFilter.LengthFilter(200)});
-        desc.setPadding(a.dp(12), a.dp(10), a.dp(12), a.dp(10));
+        desc.setPadding(a.dp(12), a.dp(10), a.dp(12), a.dp(24));
         a.outline(desc, WHITE, LINE, 12);
-        reasonCard.addView(desc, MATCH_PARENT, a.dp(84));
+        FrameLayout description = new FrameLayout(a);
+        description.addView(desc, MATCH_PARENT, MATCH_PARENT);
+        reasonCard.addView(description, MATCH_PARENT, a.dp(84));
+        TextView count = a.label(desc.length() + "/200", 12, MUTED, false);
+        count.setGravity(Gravity.END);
+        count.setPadding(0, 0, a.dp(12), a.dp(6));
+        description.addView(count, new FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END | Gravity.BOTTOM));
+        watch(desc, value -> {
+            a.p2.applyReasonText = value;
+            count.setText(value.length() + "/200");
+        });
 
-        EditText evidence = null;
         if (!refundOnlyLocked) {
             a.gap(reasonCard, 10);
             reasonCard.addView(a.label("凭证图片链接（选填，换行分隔，最多 5 条）", 12, MUTED, false));
-            evidence = new EditText(a);
+            EditText evidence = new EditText(a);
             evidence.setContentDescription("凭证链接");
             evidence.setHint("支持相对路径或 HTTPS 图片链接");
             evidence.setText(a.p2.applyEvidence);
+            watch(evidence, value -> a.p2.applyEvidence = value);
             evidence.setTextSize(13);
             evidence.setTextColor(INK);
             evidence.setHintTextColor(FAINT);
@@ -147,18 +167,6 @@ final class AfterSaleScreens {
             a.outline(evidence, WHITE, LINE, 12);
             reasonCard.addView(evidence, MATCH_PARENT, a.dp(60));
         }
-
-        LinearLayout amountCard = a.card();
-        a.outline(amountCard, Phase2Tokens.READONLY_BG, Phase2Tokens.READONLY_BORDER, 14);
-        LinearLayout amtRow = a.box(true, 0);
-        LinearLayout amtLeft = a.box(false, 0);
-        amtLeft.addView(a.label("退款金额", 14, INK, true));
-        amtLeft.addView(Phase2Ui.badge(a, "系统核算 · 不可修改", Phase2Tokens.REFUND_BG, Phase2Tokens.REFUND_BORDER, Phase2Tokens.REFUND_FG),
-                WRAP_CONTENT, WRAP_CONTENT);
-        a.flex(amtRow, amtLeft);
-        amtRow.addView(a.amount(payable, 20, false));
-        amountCard.addView(amtRow);
-        amountCard.addView(a.label("本阶段支持整单原路退款，退款金额 " + MainActivity.money(payable) + "，不支持手动修改金额", 12, MUTED, false));
 
         if (!a.p2.applyError.isEmpty()) {
             LinearLayout err = a.card();
@@ -169,11 +177,8 @@ final class AfterSaleScreens {
         LinearLayout bar = Phase2Ui.stickyBar(a);
         TextView submit = Phase2Ui.solidButton(a, "提交售后申请", () -> {}, eligible);
         bar.addView(submit, MATCH_PARENT, a.dp(44));
-        EditText evidenceField = evidence;
         submit.setOnClickListener(v -> {
             if (a.busy || !eligible) return;
-            a.p2.applyReasonText = desc.getText().toString().trim();
-            a.p2.applyEvidence = evidenceField == null ? "" : evidenceField.getText().toString().trim();
             if (a.p2.applyReasonCode.isEmpty()) {
                 a.p2.applyError = "请先选择申请原因";
                 a.render();
@@ -190,13 +195,14 @@ final class AfterSaleScreens {
             a.progress(submit, "提交中…");
             a.request(a.api.shop + "/orders/" + android.net.Uri.encode(orderNo) + "/after-sales",
                     json("type", lockedType, "reason_code", a.p2.applyReasonCode,
-                            "reason_text", a.p2.applyReasonText, "evidence_urls", urls), data -> {
+                            "reason_text", a.p2.applyReasonText.trim(), "evidence_urls", urls), data -> {
                 a.busy = false;
                 a.p2.afterSale = data;
                 a.toast("售后申请已提交");
                 a.show(AFTER_SALE_DETAIL);
             }, e -> {
                 a.unlock(submit, "提交售后申请");
+                if (NetworkIssue.from(e) != null) { a.error(e, submit::performClick); return; }
                 a.p2.applyError = Phase2Tokens.errorMessage(e);
                 a.toast(a.p2.applyError);
                 a.render();
@@ -271,12 +277,10 @@ final class AfterSaleScreens {
             String refNo = !Phase2Tokens.str(refund, "provider_refund_no").isEmpty()
                     ? Phase2Tokens.str(refund, "provider_refund_no")
                     : Phase2Tokens.str(refund, "refund_id");
-            rc.addView(a.label("已原路退回 " + MainActivity.money(refundCents)
-                    + (refNo.isEmpty() ? "" : "（退款单号：" + refNo + "）"), 13, Phase2Tokens.DONE_SUB, false));
+            rc.addView(a.label("款项已按原支付路径退回，可凭下方退款流水号核对到账", 13, Phase2Tokens.DONE_SUB, false));
             a.pair(rc, "退款路径", "原路退回 · 沙箱通道");
             if (!refNo.isEmpty()) {
-                a.pair(rc, "退款流水号", refNo);
-                rc.addView(Phase2Ui.copyPill(a, "复制退款单号", "退款单号", refNo, "退款单号已复制"), WRAP_CONTENT, WRAP_CONTENT);
+                Phase2Ui.receipt(a, rc, "退款流水号", refNo, "复制退款单号", true);
             }
             String refAt = !Phase2Tokens.str(sale, "refunded_at").isEmpty() ? Phase2Tokens.str(sale, "refunded_at")
                     : Phase2Tokens.str(refund, "refunded_at");
@@ -308,14 +312,13 @@ final class AfterSaleScreens {
     static void renderReturnShipmentCard(MainActivity a, JSONObject sale, String asNo) {
         LinearLayout card = a.card();
         card.addView(a.label("退货寄回地址与单号", 15, INK, true));
-        a.gap(card, 6);
         JSONObject addr = sale.optJSONObject("return_address");
         if (addr != null) {
             String rec = addr.optString("recipient_name");
             String phone = addr.optString("recipient_phone");
             String detail = addr.optString("detail_address");
             String full = rec + " " + phone + " " + detail;
-            LinearLayout box = a.box(false, 12);
+            LinearLayout box = a.box(false, 8);
             a.outline(box, Phase2Tokens.READONLY_BG, Phase2Tokens.READONLY_BORDER, 12);
             LinearLayout top = a.box(true, 0);
             a.flex(top, a.label("退货收件人：" + rec + "  " + phone, 13, INK, true));
@@ -323,10 +326,8 @@ final class AfterSaleScreens {
             box.addView(top);
             box.addView(a.label("退货地址：" + detail, 13, MUTED, false));
             card.addView(box, MATCH_PARENT, WRAP_CONTENT);
-            a.gap(card, 12);
+            a.gap(card, 8);
         }
-        card.addView(a.label("填写退货物流信息", 14, INK, true));
-        a.gap(card, 6);
         EditText company = a.field(card, "退货快递公司", "请输入快递公司（如顺丰速运）", "", InputType.TYPE_CLASS_TEXT);
         EditText tracking = a.field(card, "退货快递单号", "请输入退货快递单号", "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
@@ -356,7 +357,7 @@ final class AfterSaleScreens {
                 a.unlock(submit, "提交退货单号");
                 company.setEnabled(true);
                 tracking.setEnabled(true);
-                a.toast(Phase2Tokens.errorMessage(e));
+                a.error(e, submit::performClick);
             });
         });
     }
@@ -364,23 +365,23 @@ final class AfterSaleScreens {
     static void renderTimeline(MainActivity a, JSONObject sale, String status, boolean refundOnly) {
         LinearLayout card = a.card();
         card.addView(a.label("售后处理进度", 15, INK, true));
-        a.gap(card, 10);
+        a.gap(card, 6);
         int stage = switch (status) {
             case "REQUESTED" -> 0;
-            case "AWAITING_RETURN_SHIPMENT" -> 1;
-            case "RETURN_IN_TRANSIT" -> 2;
+            case "AWAITING_RETURN_SHIPMENT", "RETURN_IN_TRANSIT" -> 2;
             case "RETURN_RECEIVED", "REFUNDING", "REFUND_FAILED" -> 3;
             case "REFUNDED" -> 4;
             case "REJECTED", "CANCELED" -> 1;
             default -> 0;
         };
+        boolean awaiting = "AWAITING_RETURN_SHIPMENT".equals(status);
         boolean rejected = "REJECTED".equals(status);
         boolean canceled = "CANCELED".equals(status);
         String[][] steps = {
                 {"已提交售后申请", Phase2Tokens.reasonLabel(sale.optString("reason_code"))},
-                {rejected ? "商家已驳回" : canceled ? "顾客已撤回申请" : "商家审核",
-                        rejected ? sale.optString("merchant_reject_reason") : canceled ? "订单已恢复原状态" : "商家审核售后申请"},
-                {"填写退货单号并寄回", refundOnly ? "仅退款 · 无需寄回" : "按退货地址寄回并提交快递单号"},
+                {rejected ? "商家已驳回" : canceled ? "顾客已撤回申请" : awaiting ? "商家审核 · 已同意退货" : "商家审核",
+                        rejected ? sale.optString("merchant_reject_reason") : canceled ? "订单已恢复原状态" : awaiting ? "商家已提供退货地址" : "商家审核售后申请"},
+                {"填写退货单号并寄回", refundOnly ? "仅退款 · 无需寄回" : awaiting ? "请按上方仓库地址寄回商品并提交运单号" : "按退货地址寄回并提交快递单号"},
                 {"商家确认签收", refundOnly ? "仅退款 · 无需签收" : "商家验货签收并触发原路退款"},
                 {"原路退款成功", "REFUNDED".equals(status) ? "款项已原路退回" : "原路退回至原支付渠道"}
         };
@@ -392,7 +393,7 @@ final class AfterSaleScreens {
             int dot = (current && (rejected || "REFUND_FAILED".equals(status))) ? RED
                     : done ? Phase2Tokens.DONE_FG
                     : current ? Phase2Tokens.AS_FG : Phase2Tokens.TIMELINE_DOT;
-            int halo = current ? ((rejected || "REFUND_FAILED".equals(status)) ? 0xfff6d5cf : 0xffe8d9ec)
+            int halo = current ? ((rejected || "REFUND_FAILED".equals(status)) ? 0xfff6d5cf : awaiting ? 0xffeae0ee : 0xffe8d9ec)
                     : ("REFUNDED".equals(status) && last ? 0xffd1ebdc : 0);
             Phase2Ui.timelineRow(a, card, steps[i][0], steps[i][1], "", dot, halo, current || ("REFUNDED".equals(status) && last), hollow, last);
         }

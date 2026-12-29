@@ -15,11 +15,7 @@ final class LogisticsScreen {
 
     static void open(MainActivity a, String orderNo) {
         if (a.busy) return;
-        int current = ++a.navigation;
-        a.screen = LOGISTICS;
-        a.reading = true;
-        a.problem = "";
-        a.render();
+        int current = a.beginPage(LOGISTICS, () -> open(a, orderNo), orderNo.equals(Phase2Tokens.str(a.p2.logistics, "order_no")));
         a.request(a.api.shop + "/orders/" + android.net.Uri.encode(orderNo) + "/logistics", null, data -> {
             if (a.navigation != current) return;
             a.reading = false;

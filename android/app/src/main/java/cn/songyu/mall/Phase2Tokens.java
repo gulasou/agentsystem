@@ -30,15 +30,20 @@ final class Phase2Tokens {
         for (int i = 0; i < REASON_CODES.length; i++) {
             if (REASON_CODES[i].equals(code)) return REASON_LABELS[i];
         }
-        return code == null || code.isEmpty() ? "其他原因" : code;
+        return "其他原因";
     }
 
     static String errorMessage(Api.Failure failure) {
+        NetworkIssue issue = NetworkIssue.from(failure);
+        if (issue != null) return issue.title;
         return errorMessage(failure == null ? "" : failure.code, failure == null ? "" : failure.getMessage());
     }
 
     static String errorMessage(String code, String fallback) {
         if (code != null) switch (code) {
+            case "PROVIDER_NOT_IMPLEMENTED": return "该服务通道尚未开通，请联系客服";
+            case "INVALID_CREDENTIALS": return "手机号或密码错误";
+            case "PHONE_ALREADY_REGISTERED": return "该手机号已注册";
             case "ORDER_PAYMENT_EXPIRED": return "订单已超过 30 分钟支付时限，已自动取消并释放库存";
             case "AFTER_SALE_WINDOW_EXPIRED": return "交易已完成，已超过收货后 7 天售后申请期";
             case "AFTER_SALE_ALREADY_OPEN": return "该订单已有进行中的售后申请，请勿重复提交";
@@ -56,7 +61,7 @@ final class Phase2Tokens {
             case "DUPLICATE_REQUEST_CONFLICT": return "请求信息已变更，请刷新后重新发起";
             default: break;
         }
-        if (fallback != null && !fallback.isEmpty() && !fallback.matches("[A-Z0-9_]{4,}")) return fallback;
+        if (fallback != null && fallback.matches("[一-龥0-9，。！、：；（）…· –-]+") && fallback.matches(".*[一-龥].*")) return fallback;
         return "操作失败，请稍后重试";
     }
 

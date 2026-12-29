@@ -58,6 +58,7 @@ final class CashierScreens {
         long payable = a.order.optLong("payable_cents");
         long deadline = orderDeadlineMs(a.order);
         boolean expired = deadline > 0 && MainActivity.remainingSeconds(deadline, System.currentTimeMillis()) == 0;
+        if (expired) a.p2.payRequestId = "";
         int totalQty = 0;
         JSONArray items = a.order.optJSONArray("items");
         if (items != null) for (int i = 0; i < items.length(); i++) totalQty += items.optJSONObject(i).optInt("qty", 1);
@@ -181,10 +182,13 @@ final class CashierScreens {
                     a.p2.payRequestId = "";
                     a.toast("订单已超时取消，系统已安排迟到款原路退回");
                     a.loadOrder(orderNo);
-                } else {
+                } else if ("FAILED".equals(status)) {
                     a.p2.payRequestId = "";
                     a.p2.payOutcome = "FAILED";
                     a.p2.payError = "沙箱模拟支付失败，订单库存仍为你保留，可重新发起支付";
+                    a.show(PAY_RESULT);
+                } else {
+                    a.p2.payOutcome = "PENDING";
                     a.show(PAY_RESULT);
                 }
             }, e -> handlePayFailure(a, submit, originalTitle, orderNo, e));
@@ -198,8 +202,10 @@ final class CashierScreens {
             a.p2.payRequestId = "";
             a.toast(msg);
             a.loadOrder(orderNo);
+        } else if (NetworkIssue.from(e) != null) {
+            a.error(e, submit::performClick);
         } else {
-            a.p2.payRequestId = "";
+            if (e.status >= 400 && e.status < 500 && !e.code.isEmpty()) a.p2.payRequestId = "";
             a.p2.payError = msg;
             a.toast(msg);
             a.render();
@@ -228,7 +234,7 @@ final class CashierScreens {
             } else {
                 a.toast("支付结果仍在确认中，请稍后刷新");
             }
-        }, e -> { a.busy = false; a.toast(Phase2Tokens.errorMessage(e)); });
+        }, e -> { a.busy = false; a.error(e, () -> refreshPaymentStatus(a, orderNo)); });
     }
 
     static void renderPayResult(MainActivity a) {

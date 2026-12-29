@@ -11,14 +11,15 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
-final class Api {
-    static String host = "http://127.0.0.1:8075";
+class Api {
+    final String baseUrl;
     static final String CUSTOMER = "/api/v1/customer";
     static final String ADDRESSES = CUSTOMER + "/addresses";
     static final String PREVIEW = CUSTOMER + "/device-orders/preview";
     final String bearer, store, shop;
 
-    Api(String bearer, String store) {
+    Api(String bearer, String store, String override) {
+        baseUrl = (ServiceUrl.SWITCH ? override : BuildConfig.API_BASE_URL).replaceFirst("/+$", "");
         this.bearer = bearer;
         this.store = store;
         shop = "/api/v1/stores/" + (store.isEmpty() ? "default" : store);
@@ -30,24 +31,36 @@ final class Api {
         final JSONObject details;
 
         Failure(int status, JSONObject error) {
-            super(error.optString("message", "请求失败 " + status));
+            super(error.optString("message"));
             this.status = status;
             code = error.optString("code");
             details = error.optJSONObject("details") == null ? json() : error.optJSONObject("details");
         }
+
+        static Failure from(Throwable cause) {
+            if (cause instanceof Failure failure) return failure;
+            for (Throwable current = cause; current != null; current = current.getCause()) {
+                if (current instanceof javax.net.ssl.SSLException ||
+                        current instanceof java.security.cert.CertPathValidatorException)
+                    return new Failure(0, json("code", "TLS_FAILED"));
+            }
+            return new Failure(0, json());
+        }
     }
 
     JSONObject call(String method, String path, JSONObject body, String credential) throws IOException, JSONException {
+        if (!ServiceUrl.valid(baseUrl)) throw new IOException();
         boolean ticket = path.startsWith("/tickets/");
         boolean chat = path.startsWith("/chat");
-        String url = host + path;
+        String url = baseUrl + path;
         if (!store.isEmpty() && !path.startsWith("/api/"))
             url += (path.contains("?") ? "&" : "?") + "store=" + store;
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod(method);
-        conn.setConnectTimeout(4000);
-        conn.setReadTimeout(path.equals("/chat") ? 70000 : 10000);
+        boolean probe = path.equals("/healthz") || path.equals("/readyz");
+        conn.setConnectTimeout(probe ? 5000 : 4000);
+        conn.setReadTimeout(probe ? 5000 : path.equals("/chat") ? 70000 : 10000);
         if (!bearer.isEmpty() && (path.startsWith(CUSTOMER + "/") || path.startsWith(shop + "/orders")
                 || path.startsWith(shop + "/after-sales") || path.startsWith("/api/v1/sandbox/payments/")
                 || path.equals("/chat") || path.equals("/tickets")))
@@ -64,6 +77,7 @@ final class Api {
                 }
             }
             int status = conn.getResponseCode();
+            if (status == 503 || (probe && status != 200)) throw new Failure(status, json());
             if (status == 204) return json();
             var stream = status < 300 ? conn.getInputStream() : conn.getErrorStream();
             if (stream == null) throw new Failure(status, json());

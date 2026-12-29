@@ -1,8 +1,46 @@
 apply plugin: 'com.android.application'
 
+def setting = { key -> providers.gradleProperty(key).orElse(providers.environmentVariable(key)) }
+def releaseUrl = setting('MALL_API_BASE_URL').getOrElse('')
+def debugUrl = setting('MALL_DEBUG_BASE_URL').getOrElse('http://127.0.0.1:8075')
+
+def verifyUrl = tasks.register('verifyReleaseApiBaseUrl') {
+    doLast {
+        def reject = { throw new GradleException('发布构建要求 MALL_API_BASE_URL 为合法的公网 HTTPS 地址，禁止空值、明文、私网及回环地址。') }
+        URI uri
+        try { uri = new URI(releaseUrl) } catch (URISyntaxException ignored) { reject() }
+        if (uri.scheme != 'https' || !uri.host || uri.userInfo != null || uri.query != null ||
+                uri.fragment != null || uri.port == 0 || uri.port > 65535 || uri.rawAuthority.endsWith(':')) reject()
+        def host = uri.host.toLowerCase(Locale.ROOT).replaceFirst(/\.$/, '')
+        if (host == 'localhost' || host.endsWith('.localhost') || host == 'local' || host.endsWith('.local')) reject()
+        if (host.contains(':') || host ==~ /[0-9.]+/) {
+            if (host.contains('%') || (!host.contains(':') && host ==~ /.*\b0[0-9]+(\..*)?/)) reject()
+            InetAddress ip
+            try { ip = InetAddress.getByName(host) } catch (UnknownHostException ignored) { reject() }
+            if (ip.anyLocalAddress || ip.loopbackAddress || ip.linkLocalAddress || ip.siteLocalAddress ||
+                    ip.multicastAddress || (ip instanceof Inet6Address && (ip.address[0] & 0xfe) == 0xfc) ||
+                    (ip instanceof Inet4Address && (ip.address[0] == 0 ||
+                            (ip.address[0] == 100 && (ip.address[1] & 0xc0) == 64)))) reject()
+        } else if (host ==~ /(?i)(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*/) reject()
+    }
+}
+tasks.matching { it.name in ['preReleaseBuild', 'assembleRelease', 'bundleRelease', 'compileReleaseJavaWithJavac'] }
+        .configureEach { dependsOn verifyUrl }
+
 android {
     namespace 'cn.songyu.mall'
     compileSdk 35
+    buildFeatures { buildConfig true }
+    buildTypes {
+        debug {
+            buildConfigField 'String', 'API_BASE_URL', groovy.json.JsonOutput.toJson(debugUrl)
+            buildConfigField 'boolean', 'ALLOW_ENV_SWITCH', 'true'
+        }
+        release {
+            buildConfigField 'String', 'API_BASE_URL', groovy.json.JsonOutput.toJson(releaseUrl)
+            buildConfigField 'boolean', 'ALLOW_ENV_SWITCH', 'false'
+        }
+    }
     defaultConfig {
         applicationId 'cn.songyu.mall'
         minSdk 26

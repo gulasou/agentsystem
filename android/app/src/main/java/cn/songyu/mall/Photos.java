@@ -34,12 +34,14 @@ final class Photos {
 
     Photos(MainActivity activity) { this.activity = activity; }
 
-    private byte[] fetch(String path) throws IOException {
-        byte[] cached = cache.get(path);
+    private byte[] fetch(String origin, String path) throws IOException {
+        if (!ServiceUrl.valid(origin)) throw new IOException();
+        String key = origin + "|" + path;
+        byte[] cached = cache.get(key);
         if (cached != null) return cached;
-        URL base = new URL(Api.host);
+        URL base = new URL(origin);
         URL url = new URL(base, path);
-        if (!"https".equals(url.getProtocol()) && !base.getAuthority().equals(url.getAuthority()))
+        if (!"https".equals(url.getProtocol()) && (!"http".equals(base.getProtocol()) || !base.getAuthority().equals(url.getAuthority())))
             throw new IOException();
         if (!"https".equals(url.getProtocol()) && !"http".equals(url.getProtocol())) throw new IOException();
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -55,7 +57,7 @@ final class Photos {
                     bytes.write(buffer, 0, n);
                 }
                 byte[] data = bytes.toByteArray();
-                cache.put(path, data);
+                cache.put(key, data);
                 return data;
             }
         } finally {
@@ -91,9 +93,10 @@ final class Photos {
         frame.addView(empty, MATCH_PARENT, MATCH_PARENT);
         if (!path.isEmpty()) {
             empty.setVisibility(View.INVISIBLE);
+            String origin = activity.api.baseUrl;
             downloads.execute(() -> {
                 try {
-                    byte[] data = fetch(path);
+                    byte[] data = fetch(origin, path);
                     BitmapFactory.Options opts = new BitmapFactory.Options();
                     opts.inJustDecodeBounds = true;
                     BitmapFactory.decodeByteArray(data, 0, data.length, opts);

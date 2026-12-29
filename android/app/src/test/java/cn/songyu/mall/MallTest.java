@@ -76,11 +76,271 @@ public class MallTest {
         assertTrue(view.performClick());
     }
 
+    @org.junit.Before public void isolateDefaultServer() {
+        org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("mall", 0).edit()
+                .putString(ServiceUrl.KEY, "http://127.0.0.1:1").commit();
+    }
+
     private static org.robolectric.android.controller.ActivityController<MainActivity> start() {
         String port = System.getenv("MALL_PORT");
         assumeTrue("请用 android/check.py 运行隔离联调", "1".equals(System.getenv("MALL_INTEGRATION")) && port != null);
-        Api.host = "http://127.0.0.1:" + Integer.parseInt(port);
+        org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("mall", 0).edit()
+                .putString(ServiceUrl.KEY, Phase2TestSupport.baseUrl()).commit();
         return Robolectric.buildActivity(MainActivity.class).setup();
+    }
+
+    @Test public void acP3Ui01_buildTypePolicy() throws Exception {
+        assertEquals(BuildConfig.DEBUG, BuildConfig.ALLOW_ENV_SWITCH);
+        assertTrue(ServiceUrl.valid("https://api.songyu.example"));
+        for (String invalid : new String[]{"", "ftp://example.org", "http://192.168.1.9:8000", "http://127.0.0.1.example.org",
+                "http://localhost@evil.example", "https://bad host", "https://example.org:99999", "https://example.org?token=x"})
+            assertFalse(invalid, ServiceUrl.valid(invalid));
+        for (String loop : new String[]{"127.0.0.1", "10.0.2.2", "localhost"})
+            assertEquals(BuildConfig.DEBUG, ServiceUrl.valid("http://" + loop + ":8075"));
+        String override = "http://127.0.0.1:1234";
+        try (var controller = Robolectric.buildActivity(MainActivity.class)) {
+            MainActivity activity = controller.get();
+            activity.api = new Api("", "", override);
+            assertEquals(BuildConfig.DEBUG ? override : BuildConfig.API_BASE_URL, activity.api.baseUrl);
+            activity.page = activity.box(false, 0);
+            activity.user = json("nickname", "林知夏");
+            activity.account();
+            assertEquals(BuildConfig.DEBUG, find(activity.page, "开发者环境（Debug）") != null);
+            assertEquals(BuildConfig.DEBUG, find(activity.page, "DEBUG") != null);
+            if (!BuildConfig.DEBUG) {
+                assertEquals(find(activity.page, "退出登录"), activity.page.getChildAt(activity.page.getChildCount() - 1));
+            }
+        }
+    }
+
+    @Test public void acP3Ui02_probeAndSwitch() throws Exception {
+        try (var controller = start()) {
+            MainActivity activity = controller.get();
+            await(() -> !activity.loading);
+            String base = activity.api.baseUrl;
+            assertEquals(Phase2TestSupport.baseUrl(), base);
+            activity.user = json("id", "demo", "nickname", "林知夏", "phone_masked", "138****1234");
+            activity.show(ACCOUNT);
+            shot(activity, "account_debug_entry");
+            click(activity.root, "开发者环境（Debug）");
+            assertEquals(DebugEnvScreen.TITLE, activity.screen);
+            for (String preset : new String[]{"127.0.0.1:8075", "10.0.2.2:8075", "预发 HTTPS", "生产 HTTPS"}) {
+                click(activity.root, preset);
+                assertTrue(find(activity.root, "保存并生效").isEnabled());
+            }
+            click(activity.root, "清空");
+            assertFalse(find(activity.root, "保存并生效").isEnabled());
+            type(activity.root, "服务地址", "http://192.168.1.9:8000");
+            assertFalse(find(activity.root, "保存并生效").isEnabled());
+            assertFalse(find(activity.root, "立即检测").isEnabled());
+            assertTrue(Phase2TestSupport.containsText(activity.root, "已拦截"));
+            shot(activity, "debug_env_error");
+            type(activity.root, "服务地址", base + "/invalid");
+            click(activity.root, "立即检测");
+            await(() -> find(activity.root, "立即检测") != null);
+            for (String path : new String[]{"/healthz", "/readyz"})
+                assertTrue(Phase2TestSupport.containsText(activity.root, path + "    失败 · 404"));
+            type(activity.root, "服务地址", base);
+            click(activity.root, "立即检测");
+            assertFalse(find(activity.root, "检测中…").isEnabled());
+            await(() -> find(activity.root, "立即检测") != null);
+            for (String path : new String[]{"/healthz", "/readyz"})
+                assertTrue(Phase2TestSupport.containsText(activity.root, path + "    正常 · "));
+            shot(activity, "debug_env_ok");
+            for (String action : new String[]{"保存并生效", "恢复默认"}) {
+                activity.bearer = activity.conversation = activity.ticketToken = "private";
+                activity.cart.put("P-01", 1);
+                activity.order = json("order_no", "1234");
+                activity.orders.put(activity.order);
+                activity.p2.payRequestId = "key";
+                activity.prefs.edit().putString("session", "private").putString(":access", "private")
+                        .putInt(":cart:P-01", 1).putString(":request", "key").commit();
+                click(activity.root, action);
+                assertNull(activity.user);
+                assertNull(activity.order);
+                assertEquals(0, activity.orders.length());
+                assertTrue(activity.api.bearer.isEmpty() && activity.ticketToken.isEmpty() && activity.conversation.isEmpty());
+                assertTrue(activity.p2.payRequestId.isEmpty() && activity.cart.isEmpty());
+                for (String key : new String[]{"session", ":access", ":cart:P-01", ":request"}) assertFalse(activity.prefs.contains(key));
+                assertTrue(org.robolectric.shadows.ShadowToast.getTextOfLatestToast().contains("请重新登录"));
+                if (action.equals("保存并生效")) {
+                    assertEquals(base, activity.prefs.getString(ServiceUrl.KEY, ""));
+                    activity.user = json("id", "demo");
+                    activity.show(ACCOUNT);
+                    click(activity.root, "开发者环境（Debug）");
+                } else {
+                    assertFalse(activity.prefs.contains(ServiceUrl.KEY));
+                    assertEquals(BuildConfig.API_BASE_URL, activity.api.baseUrl);
+                }
+            }
+        }
+    }
+
+    private static int fill(View view) {
+        return ((android.graphics.drawable.GradientDrawable) view.getBackground()).getColor().getDefaultColor();
+    }
+
+    private static void shot(MainActivity activity, String name) throws Exception {
+        java.nio.file.Files.createDirectories(java.nio.file.Path.of("build/phase3-screenshots"));
+        screenshot(activity.root, "phase3-screenshots/p3_" + name);
+    }
+
+    @Test public void acP3Ui03_maintenancePreservesReturnForm() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup(); ServerSocket gateway = new ServerSocket()) {
+            MainActivity activity = controller.get();
+            gateway.bind(new InetSocketAddress("127.0.0.1", 0));
+            gateway.setSoTimeout(4000);
+            activity.api = new Api("", "", "http://127.0.0.1:" + gateway.getLocalPort());
+            activity.p2.afterSale = json("after_sale_no", "sale-3", "order_no", "order-3", "status", "AWAITING_RETURN_SHIPMENT");
+            activity.show(AfterSaleScreens.AFTER_SALE_DETAIL);
+            type(activity.root, "退货快递公司", "顺丰速运");
+            type(activity.root, "退货快递单号", "SF-RET-889900");
+            for (String action : new String[]{"刷新", "重试"}) {
+                click(activity.root, action);
+                try (var socket = gateway.accept()) {
+                    socket.setSoTimeout(4000);
+                    var reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                    assertEquals("GET /api/v1/stores/default/after-sales/sale-3 HTTP/1.1", reader.readLine());
+                    while (!reader.readLine().isEmpty()) {}
+                    socket.getOutputStream().write(("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+                            + "ERR_MAINTENANCE").getBytes(StandardCharsets.US_ASCII));
+                }
+                await(() -> !activity.reading);
+                assertNotNull(find(activity.root, "松屿服务正在维护升级"));
+                assertNotNull(find(activity.root, "SF-RET-889900"));
+                assertFalse(Phase2TestSupport.containsText(activity.root, "ERR_"));
+            }
+        }
+    }
+
+    @Test public void acP3Ui03_networkFailures() throws Exception {
+        for (Throwable cause : new Throwable[]{new javax.net.ssl.SSLHandshakeException("ERR_TLS"),
+                new javax.net.ssl.SSLPeerUnverifiedException("ERR_TLS"), new javax.net.ssl.SSLException("ERR_TLS"),
+                new java.io.IOException(new java.security.cert.CertPathValidatorException())})
+            assertEquals(NetworkIssue.TLS, NetworkIssue.from(Api.Failure.from(cause)));
+        for (Throwable cause : new Throwable[]{new java.net.UnknownHostException(), new java.net.ConnectException(),
+                new java.net.SocketTimeoutException()})
+            assertEquals(NetworkIssue.OFFLINE, NetworkIssue.from(Api.Failure.from(cause)));
+        assertEquals(NetworkIssue.MAINTENANCE, NetworkIssue.from(new Api.Failure(500, json("code", "SERVICE_UNAVAILABLE"))));
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            activity.tab = 2;
+            activity.offline = false;
+            activity.screen = ORDER;
+            Api.Failure[] failures = {Api.Failure.from(new javax.net.ssl.SSLHandshakeException("ERR_TLS")),
+                    Api.Failure.from(new java.net.SocketTimeoutException()), new Api.Failure(503, json("message", "Service Unavailable"))};
+            String[] names = {"error_tls", "error_offline", "error_503"};
+            for (int index = 0; index < failures.length; index++) {
+                NetworkIssue issue = NetworkIssue.values()[index];
+                activity.failedPage(failures[index]);
+                assertNotNull(find(activity.root, issue.title));
+                assertNotNull(find(activity.root, issue.body));
+                assertNotNull(find(activity.root, issue.retry));
+                if (!issue.contact.isEmpty()) assertNotNull(find(activity.root, issue.contact));
+                for (String raw : new String[]{"忽略", "Exception", "ERR_", "Service Unavailable"})
+                    assertFalse(Phase2TestSupport.containsText(activity.root, raw));
+                shot(activity, names[index]);
+                activity.show(LOGIN);
+                type(activity.root, "手机号", "13800000001");
+                boolean[] retried = {false};
+                activity.error(failures[index], () -> retried[0] = true);
+                assertNotNull(find(activity.root, issue.title));
+                click(activity.root, "重试");
+                assertTrue(retried[0]);
+                assertNotNull(find(activity.root, "13800000001"));
+                activity.screen = ORDER;
+            }
+            activity.failedPage(new Api.Failure(502, json("code", "ERR_UNKNOWN", "message", "出错：java.net.SocketException Bad Gateway")));
+            assertNotNull(find(activity.root, "操作失败，请稍后重试"));
+            assertFalse(Phase2TestSupport.containsText(activity.root, "Exception"));
+        }
+    }
+
+    @Test @Config(sdk = 35, qualifiers = "w360dp-h780dp-xxhdpi")
+    public void acP3Ui04_compactRefundCard() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            activity.order = Phase2TestSupport.sampleOrder("SY202612290011", "SHIPPED");
+            AfterSaleScreens.openApply(activity, activity.order);
+            int width = activity.dp(360), height = activity.dp(780);
+            activity.root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+            activity.root.layout(0, 0, width, height);
+            assertAmountCard(activity);
+        }
+    }
+
+    private static void assertAmountCard(MainActivity activity) {
+        ViewGroup amount = (ViewGroup) activity.page.getChildAt(4);
+        assertNotNull(find(amount, "系统核算 · 不可修改"));
+        assertFalse(Phase2TestSupport.hasEditTextContaining(amount, ""));
+        assertNotNull(find(activity.page.getChildAt(6), "申请原因 *"));
+        assertTrue(amount.getBottom() > 0 && amount.getBottom() <= activity.scroll.getHeight());
+        TextView value = (TextView) find(amount, money(activity.order.optLong("payable_cents")));
+        assertEquals(CLAY, value.getCurrentTextColor());
+    }
+
+    @Test public void acP3Ui04_paymentRetryAndDuplicateRefund() throws Exception {
+        try (var controller = start()) {
+            MainActivity activity = controller.get();
+            checkoutP2(activity, "13800000031");
+            click(activity.root, "提交订单（待支付）");
+            await(() -> !activity.placing && !activity.loading && ORDER.equals(activity.screen));
+            String number = activity.order.getString("order_no");
+            click(activity.root, "立即支付");
+            Api original = activity.api;
+            try (ServerSocket timeout = new ServerSocket()) {
+                timeout.bind(new InetSocketAddress("127.0.0.1", 0));
+                timeout.setSoTimeout(4000);
+                activity.api = orderProxy(original, timeout);
+                click(activity.root, "确认支付 ¥69.00");
+                try (var ignored = timeout.accept()) {
+                    await(() -> !activity.busy);
+                }
+            } finally { activity.api = original; }
+            assertTrue(Phase2TestSupport.containsText(activity.root, "请勿重复下单"));
+            String requestId = activity.p2.lastPayRequestId;
+            assertFalse(requestId.isEmpty());
+            assertEquals(requestId, activity.p2.payRequestId);
+            JSONObject intent = activity.api.call("POST", activity.api.shop + "/orders/" + number + "/payment-intents",
+                    json("client_request_id", requestId), "");
+            click(activity.root, "重试");
+            await(() -> !activity.busy && CashierScreens.PAY_RESULT.equals(activity.screen));
+            assertEquals(requestId, activity.p2.lastPayRequestId);
+            assertEquals(intent.getString("intent_id"), activity.p2.intent.getString("intent_id"));
+            String admin = Phase2TestSupport.adminLogin();
+            Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/orders/" + number + "/ship",
+                    json("logistics_company", "顺丰速运", "logistics_no", "SF-2026122901"), admin);
+            assertEquals("DUPLICATE_PAYMENT_REFUND_QUEUED", Phase2TestSupport.sendSignedWebhook(number, 711).getString("reconcile_action"));
+            for (boolean refunded : new boolean[]{false, true}) {
+                activity.go(2);
+                await(() -> !activity.reading);
+                String status = refunded ? "DUPLICATE_PAID_REFUNDED" : "DUPLICATE_PAID_PENDING_REFUND";
+                assertEquals(status, activity.orders.getJSONObject(0).getJSONObject("duplicate_payment").getString("status"));
+                assertNotNull(find(activity.root, refunded ? "重复扣款已原路退回" : "重复扣款原路退回中"));
+                activity.loadOrder(number);
+                await(() -> !activity.reading);
+                JSONObject duplicate = activity.order.getJSONObject("duplicate_payment");
+                assertEquals(status, duplicate.getString("status"));
+                assertEquals("SHIPPED", activity.order.getString("status"));
+                assertNotNull(find(activity.root, "已发货"));
+                assertNotNull(find(activity.root, "原订单正常有效"));
+                assertNotNull(find(activity.root, refunded ? "重复扣款已原路退回" : "检测到重复扣款 · 已安排原路退回"));
+                assertFalse(Phase2TestSupport.containsText(activity.root, "迟到支付"));
+                assertTrue(Phase2TestSupport.containsText(activity.root, "¥7.11"));
+                if (refunded) assertTrue(Phase2TestSupport.containsText(activity.root, activity.localTime(duplicate.getString("refunded_at"))));
+                else assertNotNull(find(activity.root, "状态：原路退回处理中"));
+                click(activity.root, refunded ? "复制退款号" : "复制单号");
+                var clip = activity.getSystemService(android.content.ClipboardManager.class).getPrimaryClip();
+                assertEquals(duplicate.getString(refunded ? "provider_refund_no" : "provider_trade_no"), clip.getItemAt(0).getText().toString());
+                shot(activity, refunded ? "order_dup_refunded" : "order_dup_pending");
+                View bar = activity.root.getChildAt(activity.root.getChildCount() - 1);
+                assertEquals(activity.dp(68), bar.getHeight());
+                for (String action : new String[]{"查看物流", "确认收货", "申请退货退款"}) assertTrue(find(bar, action).isEnabled());
+                if (!refunded) Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/reconciliation/refunds/"
+                        + duplicate.getString("refund_id") + "/execute", json(), admin);
+            }
+        }
     }
 
     @Test public void moneyKeepsIntegerCents() {
@@ -252,17 +512,28 @@ public class MallTest {
         }
     }
 
+    private static Api orderProxy(Api source, ServerSocket server) {
+        Api proxy = new Api(source.bearer, source.store, "http://127.0.0.1:" + server.getLocalPort());
+        return new Api(source.bearer, source.store, source.baseUrl) {
+            @Override JSONObject call(String method, String path, JSONObject body, String credential)
+                    throws java.io.IOException, org.json.JSONException {
+                Api target = method.equals("POST") && path.startsWith(shop + "/orders") ? proxy : source;
+                return target.call(method, path, body, credential);
+            }
+        };
+    }
+
     // Hold the response open past Api's read timeout, optionally before forwarding the POST.
     private static JSONObject submit(MainActivity a, int expected, boolean timeout) throws Exception {
-        String host = Api.host;
+        Api original = a.api;
+        String host = original.baseUrl;
         try (ServerSocket proxy = new ServerSocket()) {
             proxy.bind(new InetSocketAddress("127.0.0.1", 0));
             proxy.setSoTimeout(4000);
-            Api.host = "http://127.0.0.1:" + proxy.getLocalPort();
+            a.api = orderProxy(original, proxy);
             long start = System.nanoTime();
             click(a.root, "提交订单（待支付）");
             try (var socket = proxy.accept()) {
-                Api.host = host;
                 socket.setSoTimeout(4000);
                 var reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1));
                 assertEquals("POST " + a.api.shop + "/orders HTTP/1.1", reader.readLine());
@@ -305,7 +576,7 @@ public class MallTest {
                 }
                 return response;
             }
-        } finally { Api.host = host; }
+        } finally { a.api = original; }
     }
 
     private static void onePending(MainActivity a) throws Exception {
@@ -406,7 +677,7 @@ public class MallTest {
             JSONObject product = a.products.get("P-01");
             JSONObject merchant = a.api.call("POST", "/auth/register",
                     json("username", "test_branch", "name", "测试分店", "password", "Test12345"), "");
-            var conn = (HttpURLConnection) new URL(Api.host + "/admin/api/store").openConnection();
+            var conn = (HttpURLConnection) new URL(a.api.baseUrl + "/admin/api/store").openConnection();
             conn.setRequestProperty("X-Agent-Token", merchant.getString("token"));
             try (var in = conn.getInputStream()) {
                 a.openStore(new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8)).getString("id"));
@@ -889,7 +1160,15 @@ public class MallTest {
             assertFalse(Phase2TestSupport.hasEditTextContaining(a.root, "69"));
             click(a.root, "商品破损或质量问题");
             type(a.root, "补充说明", "外包装轻微压痕");
+            assertNotNull(find(a.root, "7/200"));
+            type(a.root, "凭证链接", "https://img.example/receipt.jpg");
+            click(a.root, "其他原因");
+            assertNotNull(find(a.root, "外包装轻微压痕"));
+            assertNotNull(find(a.root, "https://img.example/receipt.jpg"));
+            click(a.root, "商品破损或质量问题");
             Phase2TestSupport.screenshotP2(a.root, "p2_after_sale_apply");
+            shot(a, "after_sale_apply");
+            assertAmountCard(a);
             click(a.root, "提交售后申请");
             await(() -> !a.busy && AfterSaleScreens.AFTER_SALE_DETAIL.equals(a.screen));
             String saleNo = a.p2.afterSale.getString("after_sale_no");
@@ -901,6 +1180,28 @@ public class MallTest {
             await(() -> !a.reading && "AWAITING_RETURN_SHIPMENT".equals(a.p2.afterSale.optString("status")));
             assertTrue(Phase2TestSupport.containsText(a.root, "松屿退货仓 8 号"));
             Phase2TestSupport.screenshotP2(a.root, "p2_after_sale_return_form");
+            shot(a, "after_sale_return_form");
+            ViewGroup timeline = (ViewGroup) find(a.root, "售后处理进度").getParent();
+            assertTrue(timeline.getTop() + timeline.getChildAt(4).getTop() + a.dp(20) <= a.scroll.getHeight());
+            assertNotNull(find(timeline, "商家审核 · 已同意退货"));
+            for (int index = 0; index < 5; index++) {
+                ViewGroup rail = (ViewGroup) ((ViewGroup) timeline.getChildAt(index + 2)).getChildAt(0);
+                ViewGroup node = (ViewGroup) rail.getChildAt(0);
+                for (int layer = 0; layer < node.getChildCount(); layer++) {
+                    View dot = node.getChildAt(layer);
+                    assertEquals(rail.getWidth(), dot.getLeft() + dot.getRight());
+                }
+                if (index < 4) assertEquals(rail.getWidth(), rail.getChildAt(1).getLeft() + rail.getChildAt(1).getRight());
+                if (index < 2) {
+                    assertNotNull(find(node, "✓"));
+                    assertEquals(Phase2Tokens.DONE_FG, fill(node.getChildAt(0)));
+                } else if (index == 2) {
+                    assertEquals(a.dp(18), node.getChildAt(0).getWidth());
+                    assertEquals(0xffeae0ee, fill(node.getChildAt(0)));
+                    assertEquals(a.dp(10), node.getChildAt(1).getWidth());
+                    assertEquals(Phase2Tokens.AS_FG, fill(node.getChildAt(1)));
+                }
+            }
             click(a.root, "复制地址");
             var clip = a.getSystemService(android.content.ClipboardManager.class).getPrimaryClip();
             assertTrue(clip.getItemAt(0).getText().toString().contains("松屿退货仓 8 号"));
@@ -917,6 +1218,11 @@ public class MallTest {
             assertTrue(Phase2TestSupport.containsText(a.root, "原路退款凭证"));
             assertTrue(Phase2TestSupport.containsText(a.root, a.p2.afterSale.getJSONObject("refund").getString("provider_refund_no")));
             Phase2TestSupport.screenshotP2(a.root, "p2_after_sale_refunded");
+            shot(a, "after_sale_refunded");
+            TextView copy = (TextView) find(a.root, "复制退款单号");
+            assertEquals(WHITE, fill(copy));
+            assertEquals(Phase2Tokens.DONE_FG, copy.getCurrentTextColor());
+            assertNotNull(find(a.root, "款项已按原支付路径退回，可凭下方退款流水号核对到账"));
         }
     }
 
