@@ -227,6 +227,8 @@ app.get("/readyz")(production.readiness)
 @app.middleware("http")
 async def protect_credentials(request: WebRequest, call_next):
     if request.url.path in production.PROBES:
+        if request.scope.get("query_string"):
+            request.scope["query_string"] = production.redact(str(request.query_params)).encode("ascii")
         return await call_next(request)
     if any(key.lower() in {"token", "access_token", "ticket_token", "password", "secret"} for key in request.query_params):
         # Uvicorn formats its access log from this scope when the response starts.

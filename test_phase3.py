@@ -182,22 +182,73 @@ class PhaseThree(PaymentFixture):
             self.assertNotIn(value, output)
         self.assertIn("[REDACTED]", output)
 
+    def test_probe_redaction(self):
+        import production
+        access, ticket = secrets.token_hex(16), secrets.token_hex(16)
+        query = f"?access_token={access}&ticket_token={ticket}"
+        masked = "?access_token=[REDACTED]&ticket_token=[REDACTED]"
+        with self.assertLogs("uvicorn.access", "INFO") as requests, self.assertLogs("uvicorn", "ERROR") as errors:
+            production.install_filters()
+            self.assertEqual(self.api("/healthz" + query)["status"], "ok")
+            self.assertEqual(self.api("/readyz" + query)["status"], "ready")
+            self.api("/healthz?access%5Ftoken=" + access)
+            with self.assertLogs(level="ERROR") as failures, patch.object(self.migration, "now", side_effect=RuntimeError(query)):
+                result = self.api("/healthz" + query, expected=500, code="SERVICE_UNAVAILABLE")
+            logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d ' + query,
+                                                     "local", "GET", "/?refresh_token=" + access, "1.1", 200)
+            try:
+                raise RuntimeError(ticket)
+            except RuntimeError:
+                logging.getLogger("uvicorn").exception("Request failed %s", query)
+        output = "\n".join(requests.output + errors.output + failures.output) + str(result)
+        self.assertNotIn(access, output)
+        self.assertNotIn(ticket, output)
+        self.assertIn("Request failed [REDACTED]", output)
+        for path in ("/healthz", "/readyz"):
+            self.assertIn("GET " + path + masked, output)
+        self.assertIn("refresh_token=[REDACTED]", output)
+        self.assertIn("Request failed " + masked, output)
+
+    def configure_production(self):
+        private = self.root / "credential"
+        private.write_bytes(secrets.token_bytes(64))
+        os.environ.update(RAG_PAYMENT_PROVIDER="wechat_pay", RAG_PAYMENT_SANDBOX_ENABLED="0", WECHAT_MCH_ID=uuid4().hex,
+                          WECHAT_APP_ID=uuid4().hex, WECHAT_API_V3_KEY=secrets.token_hex(16), WECHAT_PRIVATE_KEY_PATH=str(private),
+                          WECHAT_CERT_SERIAL_NO=uuid4().hex)
+
+    def test_production_origins(self):
+        self.configure_production()
+        valid = "https://admin.songyu.example:8443"
+        invalid = ("http://admin.songyu.example", "HTTPS://admin.songyu.example", valid + "/", valid + "/path",
+                   valid + "?a=1", valid + "#top", "https://user:pass@host", " https://host", "https://host ",
+                   "https://ho st", "https://", "https://host:bad", "https://host:65536", "https://host:")
+        with patch.dict(os.environ, RAG_ALLOWED_ORIGINS=valid):
+            self.assertTrue(self.cli("preflight_check", "--env", "production", "--json")["ok"])
+        for origin in invalid:
+            with self.subTest(origin=origin), patch.dict(os.environ, RAG_ALLOWED_ORIGINS=origin):
+                result = self.cli("preflight_check", "--env", "production", "--json", ok=False)
+                self.assertEqual(result["errors"], ["RAG_ALLOWED_ORIGINS"])
+        with patch.dict(os.environ, RAG_ENV="production", RAG_ALLOWED_ORIGINS=",".join((valid, *invalid))):
+            status, reply = self.api("/readyz", expected=0)
+            self.assertEqual((status, reply["checks"]["config"]), (503, "config_invalid"))
+            for origin in (valid, *invalid, "https://host"):
+                with urlopen(Request(self.base + "/healthz", headers={"Origin": origin}), timeout=5) as response:
+                    self.assertEqual(response.headers.get("Access-Control-Allow-Origin"), valid if origin == valid else None)
+
     def test_sec_04(self):
         import app
         async def startup():
             async with app.lifespan(app.app):
                 pass
 
-        private = self.root / "credential"
-        private.write_bytes(secrets.token_bytes(64))
-        os.environ.update(RAG_PAYMENT_PROVIDER="wechat_pay", RAG_PAYMENT_SANDBOX_ENABLED="0", WECHAT_MCH_ID=uuid4().hex,
-                          WECHAT_APP_ID=uuid4().hex, WECHAT_API_V3_KEY=secrets.token_hex(16), WECHAT_PRIVATE_KEY_PATH=str(private),
-                          WECHAT_CERT_SERIAL_NO=uuid4().hex)
+        self.configure_production()
         def check(ok):
             return self.cli("preflight_check", "--env", "production", "--json", ok=ok)
         self.assertTrue(check(True)["ok"])
         with patch.dict(os.environ, RAG_ENV="production"):
             asyncio.run(startup())
+            with patch.dict(os.environ, RAG_ALLOWED_ORIGINS="http://admin.example"), self.assertRaisesRegex(RuntimeError, "RAG_ALLOWED_ORIGINS"):
+                asyncio.run(startup())
             with patch.dict(os.environ, RAG_PAYMENT_SANDBOX_ENABLED="1"), self.assertRaises(RuntimeError):
                 asyncio.run(startup())
         for name, value in (("RAG_PAYMENT_SANDBOX_ENABLED", "1"), ("RAG_PAYMENT_WEBHOOK_SECRET", secrets.token_hex(5)),

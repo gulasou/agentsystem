@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sqlite3
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
@@ -16,7 +17,7 @@ from providers.payment import payment_provider, weak
 
 PROBES = ("/healthz", "/readyz")
 HEADER = re.compile(r"(?i)(\b(?:authorization|x-ticket-token|x-agent-token|x-sandbox-signature|(?:set-)?cookie)\b['\"]?\s*[:=,]\s*)[^\r\n]+")
-QUERY = re.compile(r"(?i)(\b(?:token|password|secret)=)[^&\s]+")
+QUERY = re.compile(r"(?i)(\b(?:[a-z0-9_]*token|password|secret)=)[^&\s]+")
 DB_PATH = re.compile(r"(?i)(?:[a-z]:[\\/]|/)[^\r\n'\"]*?\.(?:db|sqlite3?)(?=\b)")
 
 
@@ -32,6 +33,7 @@ def redact(text):
 class RedactFilter(logging.Filter):
     def filter(self, record):
         if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            record.msg = redact(str(record.msg))
             record.args = tuple(redact(arg) if isinstance(arg, str) else arg for arg in record.args)
         else:
             record.msg, record.args = redact(record.getMessage()), ()
@@ -47,8 +49,26 @@ def install_filters():
                 target.addFilter(RedactFilter())
 
 
+def valid_origin(value, require_https):
+    if require_https and not value.startswith("https://"):
+        return False
+    if re.search(r"[\s\x00-\x1f\x7f?#]", value):
+        return False
+    try:
+        origin = urlsplit(value)
+        return (origin.scheme in ("http", "https") and bool(origin.hostname) and origin.port != 0
+                and origin.username is None and origin.password is None and not origin.path
+                and re.fullmatch(r"(?:(?:[\w-]+\.)*[\w-]+\.?|\[[0-9a-fA-F:.]+\])(?::\d+)?", origin.netloc, re.ASCII) is not None)
+    except ValueError:
+        return False
+
+
 def origins():
-    return {value.strip() for value in os.getenv("RAG_ALLOWED_ORIGINS", "").split(",") if value.strip() and "*" not in value}
+    production = os.getenv("RAG_ENV") == "production"
+    values = os.getenv("RAG_ALLOWED_ORIGINS", "").split(",")
+    if not production:
+        values = map(str.strip, values)
+    return {value for value in values if valid_origin(value, production)}
 
 
 def config_errors(mode):
@@ -61,7 +81,8 @@ def config_errors(mode):
     if mode == "production":
         if os.getenv("RAG_PAYMENT_SANDBOX_ENABLED", "0") != "0":
             errors.append("RAG_PAYMENT_SANDBOX_ENABLED")
-        if "*" in os.getenv("RAG_ALLOWED_ORIGINS", ""):
+        allowed = os.getenv("RAG_ALLOWED_ORIGINS", "")
+        if allowed and not all(valid_origin(value, True) for value in allowed.split(",")):
             errors.append("RAG_ALLOWED_ORIGINS")
         if os.getenv("RAG_AGENT_TOKEN") and weak(os.environ["RAG_AGENT_TOKEN"]):
             errors.append("RAG_AGENT_TOKEN")
