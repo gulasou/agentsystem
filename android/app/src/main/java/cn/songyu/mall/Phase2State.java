@@ -2,6 +2,9 @@ package cn.songyu.mall;
 
 import org.json.JSONObject;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 final class Phase2State {
     JSONObject intent;
     JSONObject payResult;
@@ -12,7 +15,11 @@ final class Phase2State {
     String lastPayRequestId = "";
     String payOutcome = "";
     String payError = "";
-    int payChannel = 0; // 0=SUCCEEDED, 1=FAILED, 2=PENDING(hold)
+    final Map<String, String> channels = new LinkedHashMap<>();
+    String provider = "", recommended = "", sandboxOutcome = "SUCCEEDED";
+    boolean awaitingReturn, syncing;
+    int rechecks;
+    String syncedAt = "", orderSyncedAt = "";
     String applyType = "";
     String applyReasonCode = "";
     String applyReasonText = "";
@@ -23,7 +30,11 @@ final class Phase2State {
     void reset() {
         intent = payResult = logistics = afterSale = null;
         payOrderNo = payRequestId = lastPayRequestId = payOutcome = payError = "";
-        payChannel = 0;
+        channels.clear();
+        provider = recommended = syncedAt = orderSyncedAt = "";
+        sandboxOutcome = "SUCCEEDED";
+        awaitingReturn = syncing = false;
+        rechecks = 0;
         applyType = applyReasonCode = applyReasonText = applyEvidence = applyError = "";
         focusReturnForm = false;
     }

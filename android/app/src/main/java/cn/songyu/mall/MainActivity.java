@@ -66,6 +66,7 @@ public class MainActivity extends Activity {
     static final String[] STATE_NAMES = {"全部", "待支付", "待发货", "已发货", "已完成", "已取消", "售后中", "已退款"};
     static final String[] ADDRESS_FIELDS = {"recipient_name", "recipient_phone", "province", "city", "district", "detail_address"};
     final Photos photos = new Photos(this);
+    PaymentChannelLauncher launcher = PaymentChannelLauncher::launchApp;
     final Phase2State p2 = new Phase2State();
     final List<JSONObject> addresses = new ArrayList<>();
     final Set<String> changed = new HashSet<>();
@@ -393,7 +394,7 @@ public class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
-        return busy || (reading && refreshingPage) || super.dispatchTouchEvent(event);
+        return busy || (reading && refreshingPage && !screen.equals(LogisticsScreen.LOGISTICS)) || super.dispatchTouchEvent(event);
     }
 
     static String money(long cents) { return String.format(Locale.ROOT, "¥%d.%02d", cents / 100, cents % 100); }
@@ -431,19 +432,27 @@ public class MainActivity extends Activity {
         input = null;
         root.removeAllViews();
         warning = null;
+        boolean compact = screen.equals(ACCOUNT) || screen.equals(CashierScreens.CASHIER)
+                || screen.equals(CashierScreens.PAY_RESULT) || screen.equals(LogisticsScreen.LOGISTICS);
         LinearLayout top = box(true, 14);
-        root.addView(top, MATCH_PARENT, WRAP_CONTENT);
+        if (compact) top.setPadding(dp(16), 0, dp(16), 0);
+        root.addView(top, MATCH_PARENT, compact ? dp(56) : WRAP_CONTENT);
         if (!screen.isEmpty()) {
             TextView back = button("‹", false, this::onBackPressed);
             back.setContentDescription("返回");
             back.setEnabled(!busy);
-            top.addView(back);
+            back.setClickable(!busy);
+            if (compact) {
+                back.setPadding(0, 0, 0, 0);
+                back.setTextSize(21);
+                top.addView(back, dp(34), dp(34));
+            } else top.addView(back);
         } else top.addView(image(R.drawable.pine), dp(36), dp(36));
         gap(top, 10);
         String title = screen.isEmpty() ? (tab == 0 ? name : TABS[tab]) : screen;
         if (screen.equals(EDIT) && editing == null) title = "新增收货地址";
         if (screen.equals(ADDR) && choosing) title = "选择收货地址";
-        TextView heading = label(title, 20, INK, true);
+        TextView heading = label(title, compact ? 18 : 20, INK, true);
         heading.setMaxLines(2);
         flex(top, heading);
         if (screen.isEmpty() && (tab == 0 || tab == 2)) {
@@ -459,11 +468,14 @@ public class MainActivity extends Activity {
         else if (ServiceUrl.SWITCH && screen.equals(DebugEnvScreen.TITLE)) top.addView(Phase2Ui.sandboxBadge(this, "DEBUG"));
         else if (screen.equals(ORDER) && order != null && !reading && problem == null)
             top.addView(button("刷新", false, () -> loadOrder(order.optString("order_no"))));
-        else if (screen.equals(LogisticsScreen.LOGISTICS) && p2.logistics != null)
-            top.addView(button("刷新", false, () -> LogisticsScreen.open(this, p2.logistics.optString("order_no"))));
-        else if (screen.equals(AfterSaleScreens.AFTER_SALE_DETAIL) && p2.afterSale != null)
+        else if (screen.equals(LogisticsScreen.LOGISTICS) && p2.logistics != null && !reading && problem == null) {
+            TextView refresh = button("刷新", false, () -> LogisticsScreen.open(this, p2.logistics.optString("order_no")));
+            refresh.setTag(LogisticsScreen.LOGISTICS);
+            refresh.setPadding(dp(12), 0, dp(12), 0);
+            top.addView(refresh, WRAP_CONTENT, dp(30));
+        } else if (screen.equals(AfterSaleScreens.AFTER_SALE_DETAIL) && p2.afterSale != null)
             top.addView(button("刷新", false, () -> AfterSaleScreens.openDetail(this, p2.afterSale.optString("after_sale_no"), false)));
-        else if (!screen.equals(LOGIN)) {
+        else if (!compact && !screen.equals(LOGIN)) {
             TextView shop = label(name, 13, MUTED, false);
             shop.setMaxWidth(dp(108));
             shop.setMaxLines(2);
@@ -683,12 +695,23 @@ public class MainActivity extends Activity {
     }
 
     void account() {
+        page.setPadding(dp(16), dp(4), dp(16), dp(ServiceUrl.SWITCH ? 12 : 32));
         LinearLayout profile = card();
         profile.addView(label(user.optString("nickname"), 18, INK, true));
         profile.addView(label(user.optString("phone_masked"), 14, MUTED, false));
         claimBar();
-        page.addView(button("收货地址管理", false, () -> { choosing = false; loadAddresses(ADDR); }));
-        gap(page, 12);
+        LinearLayout settings = card();
+        settings.setPadding(dp(16), 0, dp(16), 0);
+        TextView addresses = label("收货地址管理", 14, INK, true);
+        addresses.setGravity(Gravity.CENTER_VERTICAL);
+        addresses.setOnClickListener(v -> { choosing = false; loadAddresses(ADDR); });
+        settings.addView(addresses, MATCH_PARENT, dp(48));
+        divider(settings, 0xffeceee9);
+        LinearLayout version = box(true, 0);
+        flex(version, label("当前版本", 14, INK, false));
+        version.addView(label("v" + BuildConfig.VERSION_NAME, 14, MUTED, false));
+        settings.addView(version, MATCH_PARENT, dp(48));
+        gap(page, 8);
         TextView exit = button("退出登录", false, () -> confirm("退出登录",
                 "退出后将清除本机登录状态，已提交订单可在重新登录后查看。", "确认退出", () -> {
             busy = true;
@@ -1488,6 +1511,7 @@ public class MainActivity extends Activity {
             if (navigation != current) return;
             reading = false;
             order = data;
+            p2.orderSyncedAt = LogisticsScreen.now();
             render();
             if (data.optString("status").equals("CANCELED")) refresh();
         }, e -> { if (navigation == current) failedPage(e); });
@@ -1660,6 +1684,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (p2.awaitingReturn && screen.equals(CashierScreens.CASHIER)) CashierScreens.returned(this);
         poll();
     }
 
@@ -1678,7 +1703,9 @@ public class MainActivity extends Activity {
             case ADDR -> { if (choosing) loadAddresses(CHECKOUT); else show(ACCOUNT); }
             case CHECKOUT -> go(1);
             case ORDER -> go(2);
-            case CashierScreens.CASHIER, CashierScreens.PAY_RESULT, LogisticsScreen.LOGISTICS -> {
+            case CashierScreens.CASHIER -> confirm("离开收银台？", "离开后订单将保留在待支付列表，超时将自动关闭。",
+                    "离开", () -> loadOrder(p2.payOrderNo));
+            case CashierScreens.PAY_RESULT, LogisticsScreen.LOGISTICS -> {
                 if (order != null) loadOrder(order.optString("order_no"));
                 else go(2);
             }

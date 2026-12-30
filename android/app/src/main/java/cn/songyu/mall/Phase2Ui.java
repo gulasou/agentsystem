@@ -5,13 +5,28 @@ import android.content.ClipboardManager;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.view.animation.Animation;
+import android.view.animation.RotateAnimation;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import static android.view.ViewGroup.LayoutParams.*;
 
 final class Phase2Ui {
+    static ImageView spinner(MainActivity a, int color) {
+        ImageView ring = new ImageView(a);
+        ring.setImageResource(R.drawable.sync_ring);
+        ring.setColorFilter(color);
+        RotateAnimation rotation = new RotateAnimation(0, 360, Animation.RELATIVE_TO_SELF, .5f, Animation.RELATIVE_TO_SELF, .5f);
+        rotation.setDuration(900);
+        rotation.setRepeatCount(Animation.INFINITE);
+        rotation.setInterpolator(new android.view.animation.LinearInterpolator());
+        ring.startAnimation(rotation);
+        return ring;
+    }
+
     static LinearLayout stickyBar(MainActivity a) {
         a.divider(a.root, MainActivity.LINE);
         LinearLayout bar = a.box(true, 0);
@@ -84,7 +99,7 @@ final class Phase2Ui {
         return v;
     }
 
-    static void receipt(MainActivity activity, LinearLayout card, String label, String number, String action, boolean refunded) {
+    static TextView receipt(MainActivity activity, LinearLayout card, String label, String number, String action, boolean refunded) {
         int color = refunded ? Phase2Tokens.DONE_FG : MainActivity.WARN;
         int border = refunded ? Phase2Tokens.DONE_BORDER : Phase2Tokens.HOLD_BORDER;
         activity.gap(card, 8);
@@ -102,6 +117,7 @@ final class Phase2Ui {
         value.setTypeface(android.graphics.Typeface.MONOSPACE);
         card.addView(value);
         if (!refunded) card.addView(activity.label("状态：原路退回处理中", 11, Phase2Tokens.HOLD_SUB, false));
+        return value;
     }
 
     static void timelineRow(MainActivity a, LinearLayout parent, String title, String desc, String time,

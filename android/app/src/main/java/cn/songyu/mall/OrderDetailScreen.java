@@ -173,13 +173,17 @@ final class OrderDetailScreen {
             String company = Phase2Tokens.str(order, "logistics_company");
             String track = Phase2Tokens.str(order, "logistics_no");
             col.addView(a.label(company.isEmpty() ? "物流进度" : company + " · " + track, 14, Phase2Tokens.SHIPPED_FG, true));
+            LogisticsScreen.source(a, col, order, a.p2.orderSyncedAt);
+            JSONArray events = order.optJSONArray("events");
             JSONArray evs = order.optJSONArray("logistics_events");
             String latest = (evs != null && evs.length() > 0) ? evs.optString(evs.length() - 1) : "点击查看完整物流轨迹";
+            if (events != null && events.length() > 0) latest = Phase2Tokens.str(events.optJSONObject(0), "description");
             col.addView(a.label(latest, 13, MUTED, false));
             a.flex(row, col);
             row.addView(a.label("›", 22, Phase2Tokens.SHIPPED_FG, true));
             logCard.addView(row);
             logCard.setOnClickListener(v -> LogisticsScreen.open(a, number));
+            if (LogisticsScreen.fallback(order)) LogisticsScreen.notice(a, () -> a.loadOrder(number));
         }
         if ("AFTER_SALE_OPEN".equals(state) && !asNo.isEmpty()) {
             LinearLayout asCard = a.card();
@@ -241,7 +245,8 @@ final class OrderDetailScreen {
         a.pair(info, "所属店铺", a.name);
         if (!Phase2Tokens.str(order, "created_at").isEmpty()) a.pair(info, "下单时间", a.localTime(Phase2Tokens.str(order, "created_at")));
         if (!Phase2Tokens.str(order, "paid_at").isEmpty()) {
-            a.pair(info, "支付方式", "沙箱支付（模拟通道）");
+            String channel = number.equals(a.p2.payOrderNo) ? Phase2Tokens.str(a.p2.payResult, "provider") : "";
+            a.pair(info, "支付方式", CashierScreens.name(channel));
             a.pair(info, "支付时间", a.localTime(Phase2Tokens.str(order, "paid_at")));
         }
         if (!Phase2Tokens.str(order, "shipped_at").isEmpty()) a.pair(info, "发货时间", a.localTime(Phase2Tokens.str(order, "shipped_at")));

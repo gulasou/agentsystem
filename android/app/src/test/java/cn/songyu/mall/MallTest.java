@@ -44,7 +44,11 @@ public class MallTest {
         android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
         bitmap.eraseColor(0xfffaf9f5);
         view.draw(new android.graphics.Canvas(bitmap));
-        try (var out = new java.io.FileOutputStream("build/" + name + ".png")) {
+        var dir = java.nio.file.Path.of(System.getenv().getOrDefault("TEMP", System.getProperty("java.io.tmpdir")),
+                name.startsWith("p4_") ? "songyu-p4-screenshots" : "songyu-legacy-screenshots");
+        var file = dir.resolve(name + ".png");
+        java.nio.file.Files.createDirectories(file.getParent());
+        try (var out = new java.io.FileOutputStream(file.toFile())) {
             android.graphics.Bitmap.createScaledBitmap(bitmap, 390, 844, true)
                 .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
         }
@@ -134,19 +138,35 @@ public class MallTest {
             assertFalse(find(activity.root, "保存并生效").isEnabled());
             assertFalse(find(activity.root, "立即检测").isEnabled());
             assertTrue(Phase2TestSupport.containsText(activity.root, "已拦截"));
-            shot(activity, "debug_env_error");
+            for (String label : new String[]{"保存并生效", "立即检测"}) {
+                TextView button = (TextView) find(activity.root, label);
+                assertFalse(button.isClickable());
+                assertEquals(0xff55645d, button.getCurrentTextColor());
+                assertEquals(0xffe6ece8, ((android.graphics.drawable.GradientDrawable) button.getBackground()).getColor().getDefaultColor());
+            }
+            screenshot(activity.root, "p4_debug_env_blocked");
             type(activity.root, "服务地址", base + "/invalid");
             click(activity.root, "立即检测");
             await(() -> find(activity.root, "立即检测") != null);
             for (String path : new String[]{"/healthz", "/readyz"})
-                assertTrue(Phase2TestSupport.containsText(activity.root, path + "    失败 · 404"));
+                assertTrue(Phase2TestSupport.containsText((View) find(activity.root, "GET " + path).getParent(), "失败 · 404"));
             type(activity.root, "服务地址", base);
             click(activity.root, "立即检测");
             assertFalse(find(activity.root, "检测中…").isEnabled());
             await(() -> find(activity.root, "立即检测") != null);
             for (String path : new String[]{"/healthz", "/readyz"})
-                assertTrue(Phase2TestSupport.containsText(activity.root, path + "    正常 · "));
+                assertTrue(Phase2TestSupport.containsText((View) find(activity.root, "GET " + path).getParent(), "正常 · "));
             shot(activity, "debug_env_ok");
+            type(activity.root, "服务地址", base + "/probe");
+            click(activity.root, "立即检测");
+            await(() -> find(activity.root, "立即检测") != null);
+            assertTrue(Phase2TestSupport.containsText(activity.root, "正常 · "));
+            assertTrue(Phase2TestSupport.containsText(activity.root, "失败 · 503 · "));
+            assertTrue(Phase2TestSupport.containsText(activity.root, "服务依赖未就绪"));
+            assertFalse(Phase2TestSupport.containsText(activity.root, "Service Unavailable"));
+            assertFalse(Phase2TestSupport.containsText(activity.root, "Exception"));
+            screenshot(activity.root, "p4_debug_env_probe_503");
+            type(activity.root, "服务地址", base);
             for (String action : new String[]{"保存并生效", "恢复默认"}) {
                 activity.bearer = activity.conversation = activity.ticketToken = "private";
                 activity.cart.put("P-01", 1);
@@ -181,11 +201,11 @@ public class MallTest {
     }
 
     private static void shot(MainActivity activity, String name) throws Exception {
-        java.nio.file.Files.createDirectories(java.nio.file.Path.of("build/phase3-screenshots"));
         screenshot(activity.root, "phase3-screenshots/p3_" + name);
     }
 
     @Test public void acP3Ui03_maintenancePreservesReturnForm() throws Exception {
+        assumeTrue("回环 HTTP 仅限 Debug", BuildConfig.DEBUG);
         try (var controller = Robolectric.buildActivity(MainActivity.class).setup(); ServerSocket gateway = new ServerSocket()) {
             MainActivity activity = controller.get();
             gateway.bind(new InetSocketAddress("127.0.0.1", 0));
@@ -287,13 +307,13 @@ public class MallTest {
             click(activity.root, "提交订单（待支付）");
             await(() -> !activity.placing && !activity.loading && ORDER.equals(activity.screen));
             String number = activity.order.getString("order_no");
-            click(activity.root, "立即支付");
+            sandbox(activity);
             Api original = activity.api;
             try (ServerSocket timeout = new ServerSocket()) {
                 timeout.bind(new InetSocketAddress("127.0.0.1", 0));
                 timeout.setSoTimeout(4000);
                 activity.api = orderProxy(original, timeout);
-                click(activity.root, "确认支付 ¥69.00");
+                click(activity.root, "沙箱演练支付 ¥69.00");
                 try (var ignored = timeout.accept()) {
                     await(() -> !activity.busy);
                 }
@@ -303,7 +323,7 @@ public class MallTest {
             assertFalse(requestId.isEmpty());
             assertEquals(requestId, activity.p2.payRequestId);
             JSONObject intent = activity.api.call("POST", activity.api.shop + "/orders/" + number + "/payment-intents",
-                    json("client_request_id", requestId), "");
+                    json("client_request_id", requestId, "provider", "SANDBOX"), "");
             click(activity.root, "重试");
             await(() -> !activity.busy && CashierScreens.PAY_RESULT.equals(activity.screen));
             assertEquals(requestId, activity.p2.lastPayRequestId);
@@ -339,6 +359,271 @@ public class MallTest {
                 for (String action : new String[]{"查看物流", "确认收货", "申请退货退款"}) assertTrue(find(bar, action).isEnabled());
                 if (!refunded) Phase2TestSupport.adminCall("POST", "/admin/api/stores/default/reconciliation/refunds/"
                         + duplicate.getString("refund_id") + "/execute", json(), admin);
+            }
+        }
+    }
+
+    @Test public void acP4App02_buildVariantsAndChannelKeys() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            a.api = new Api("", "", BuildConfig.API_BASE_URL);
+            a.user = json("id", "demo", "nickname", "林知夏", "phone_masked", "138****1234");
+            a.show(ACCOUNT);
+            assertFalse(find(a.root, "v" + BuildConfig.VERSION_NAME).isClickable());
+            assertEquals(BuildConfig.DEBUG, find(a.root, ">") != null);
+            if (!BuildConfig.DEBUG) assertEquals(a.dp(32), a.page.getPaddingBottom());
+            screenshot(a.root, BuildConfig.DEBUG ? "p4_account_debug_entry" : "p4_account_release");
+
+            a.p2.payOrderNo = "SY202612300018";
+            a.order = Phase2TestSupport.sampleOrder(a.p2.payOrderNo, "PENDING_PAYMENT");
+            var channels = new org.json.JSONArray()
+                    .put(json("provider", "WECHAT_PAY", "display_name", "微信支付", "enabled", true, "recommended", true))
+                    .put(json("provider", "ALIPAY", "display_name", "支付宝", "enabled", true))
+                    .put(json("provider", "SANDBOX", "is_sandbox", true, "enabled", true))
+                    .put(json("provider", "OTHER", "enabled", true, "recommended", true));
+            CashierScreens.channels(a.p2, channels);
+            a.show(CashierScreens.CASHIER);
+            assertEquals(BuildConfig.DEBUG ? 3 : 2, a.p2.channels.size());
+            assertEquals(BuildConfig.DEBUG, Phase2TestSupport.containsText(a.root, "沙箱"));
+            assertEquals(BuildConfig.DEBUG, find(a.root, "DEBUG") != null);
+            assertEquals("WECHAT_PAY", a.p2.provider);
+            screenshot(a.root, BuildConfig.DEBUG ? "p4_checkout_debug" : "p4_checkout_release");
+            String first = a.p2.payRequestId;
+            click(a.root, "支付宝");
+            assertNotEquals(first, a.p2.payRequestId);
+            assertNotNull(find(a.root, "支付宝支付 ¥89.00"));
+            click(a.root, "微信支付");
+            assertNotEquals(first, a.p2.payRequestId);
+            channels.getJSONObject(0).put("enabled", false);
+            channels.getJSONObject(2).put("enabled", false);
+            CashierScreens.channels(a.p2, channels);
+            a.render();
+            assertEquals("ALIPAY", a.p2.provider);
+            assertFalse(Phase2TestSupport.containsText(a.root, "沙箱"));
+            assertEquals(PaymentChannelLauncher.Result.NO_APP, PaymentChannelLauncher.launchApp(a, "ALIPAY",
+                    json("scheme_url", "alipays://platformapi/startapp?url=x%2By")));
+            assertEquals(PaymentChannelLauncher.Result.FAILED, PaymentChannelLauncher.launchApp(a, "WECHAT_PAY",
+                    json("scheme_url", "https://example.org")));
+        }
+    }
+
+    @Test public void acP4App03_realPaymentIntentsAndResume() throws Exception {
+        for (boolean wechat : new boolean[]{true, false}) {
+            org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("mall", 0).edit().clear().commit();
+            try (var controller = start()) {
+                MainActivity a = controller.get();
+                checkoutProduct(a, wechat ? "13800000041" : "13800000042", "晨雾保温杯");
+                click(a.root, "提交订单（待支付）");
+                await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
+                click(a.root, "立即支付");
+                await(() -> !a.reading);
+                assertEquals(3, a.p2.channels.size());
+                assertEquals("WECHAT_PAY", a.p2.provider);
+                if (!wechat) click(a.root, "支付宝");
+                a.launcher = (activity, provider, params) -> {
+                    assertEquals(wechat ? "WECHAT_PAY" : "ALIPAY", provider);
+                    assertEquals(provider, params.optString("channel"));
+                    assertTrue(params.optString("scheme_url").startsWith(wechat ? "weixin://" : "alipays://"));
+                    assertFalse(params.optString("out_trade_no").isEmpty());
+                    if (wechat) {
+                        for (String field : new String[]{"app_id", "partner_id", "prepay_id", "package", "nonce_str", "timestamp", "sign"})
+                            assertFalse(params.optString(field).isEmpty());
+                    } else assertEquals(params.optString("order_string"),
+                            android.net.Uri.parse(params.optString("scheme_url")).getQueryParameter("url"));
+                    return PaymentChannelLauncher.Result.LAUNCHED;
+                };
+                click(a.root, wechat ? "微信支付 ¥89.00" : "支付宝支付 ¥89.00");
+                assertTrue(a.busy);
+                assertFalse(find(a.root, "返回").isEnabled());
+                a.onBackPressed();
+                assertEquals(CashierScreens.CASHIER, a.screen);
+                await(() -> a.p2.awaitingReturn);
+                controller.pause().resume();
+                await(() -> "SUCCEEDED".equals(a.p2.payOutcome));
+                assertTrue(a.p2.payResult.getBoolean("synced_from_provider"));
+                await(() -> find(a.root, "支付时间") != null);
+                assertEquals("PAID", a.p2.payResult.getString("order_status"));
+                click(a.root, "复制单号");
+                assertEquals(a.p2.payResult.getString("provider_trade_no"),
+                        a.getSystemService(android.content.ClipboardManager.class).getPrimaryClip().getItemAt(0).getText());
+                shadowOf(Looper.getMainLooper()).idleFor(5, java.util.concurrent.TimeUnit.SECONDS);
+                await(() -> !a.reading && ORDER.equals(a.screen));
+                assertEquals("PAID", a.order.getString("status"));
+            }
+        }
+    }
+
+    private static class PaymentApi extends Api {
+        int calls, successAt;
+        final java.util.List<Long> times = new java.util.ArrayList<>();
+        boolean unavailable, late;
+
+        PaymentApi() { super("", "", "http://127.0.0.1:1"); }
+
+        @Override JSONObject call(String method, String path, JSONObject body, String token) throws java.io.IOException {
+            if (path.endsWith("/payment")) return json("order_status", "PENDING_PAYMENT", "available_channels",
+                    new org.json.JSONArray().put(json("provider", "WECHAT_PAY", "enabled", true))
+                            .put(json("provider", "ALIPAY", "enabled", true)));
+            if (path.endsWith("/payment-intents")) {
+                String provider = body.optString("provider");
+                return json("provider", provider, "client_pay_params", json("channel", provider,
+                        "scheme_url", "weixin://app/demo/pay/", "out_trade_no", "123456", "prepay_id", "123",
+                        "order_string", "a%2Bb", "expires_at", Instant.now().plusSeconds(90).toString()));
+            }
+            assertTrue(path.endsWith("/payment/sync"));
+            assertEquals("POST", method);
+            assertEquals("{}", body.toString());
+            times.add(android.os.SystemClock.uptimeMillis());
+            calls++;
+            if (unavailable) throw new Failure(503, json("message", "Service Unavailable"));
+            if (late) return json("order_status", "CANCELED", "payment_status", "SUCCEEDED",
+                    "late_payment", json("status", "LATE_PAID_PENDING_REFUND"));
+            if (calls == successAt) return json("order_status", "PAID", "payment_status", "SUCCEEDED",
+                    "provider", "WECHAT_PAY", "synced_from_provider", true, "paid_at", Instant.now().toString(),
+                    "provider_trade_no", "4200002026123016320188461029");
+            return json("payment_status", "PENDING", "order_status", "PENDING_PAYMENT");
+        }
+    }
+
+    @Test public void acP4App03_launchFallbackAndBoundedPolling() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            PaymentApi api = new PaymentApi();
+            a.api = api;
+            a.order = Phase2TestSupport.sampleOrder("SY202612300018", "PENDING_PAYMENT");
+            CashierScreens.openCashier(a, true);
+            await(() -> !a.reading);
+            a.launcher = (activity, provider, params) -> PaymentChannelLauncher.Result.NO_APP;
+            click(a.root, "微信支付 ¥89.00");
+            a.onBackPressed();
+            assertTrue(a.busy);
+            await(() -> !a.busy);
+            assertNotNull(find(a.root, "未检测到微信客户端"));
+            screenshot(a.root, "p4_checkout_no_app");
+            click(a.root, "切换支付宝支付");
+            assertEquals("ALIPAY", a.p2.provider);
+            click(a.root, "支付宝支付 ¥89.00");
+            await(() -> !a.busy);
+            assertNotNull(find(a.root, "未检测到支付宝客户端"));
+            a.launcher = (activity, provider, params) -> PaymentChannelLauncher.Result.CANCELED;
+            click(a.root, "重新拉起");
+            await(() -> !a.busy);
+            assertNotNull(find(a.root, "您已取消本次支付"));
+            screenshot(a.root, "p4_checkout_canceled");
+            click(a.root, "继续支付");
+            await(() -> !a.reading);
+            click(a.root, "微信支付");
+            a.launcher = (activity, provider, params) -> PaymentChannelLauncher.Result.LAUNCHED;
+            click(a.root, "微信支付 ¥89.00");
+            await(() -> a.p2.awaitingReturn);
+            screenshot(a.root, "p4_checkout_launching");
+            long returned = android.os.SystemClock.uptimeMillis();
+            controller.pause().resume();
+            var clock = shadowOf(Looper.getMainLooper());
+            // Native animations can advance Robolectric's clock while draining the main looper.
+            for (int i = 0; i <= 3; i++) {
+                await(() -> !a.p2.syncing);
+                if ("MANUAL".equals(a.p2.payOutcome)) break;
+                clock.idleFor(2, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            assertEquals(api.times.toString(), 4, api.calls);
+            assertTrue(api.times.get(0) - returned < 2000);
+            for (int i = 1; i <= 3; i++) assertTrue(api.times.toString(), api.times.get(i) - api.times.get(i - 1) >= 2000);
+            clock.idleFor(20, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(4, api.calls);
+            assertEquals("MANUAL", a.p2.payOutcome);
+            api.unavailable = true;
+            click(a.root, "立即刷新状态");
+            await(() -> !a.p2.syncing);
+            assertTrue(Phase2TestSupport.containsText(a.root, "暂时无法核对"));
+            assertFalse(Phase2TestSupport.containsText(a.root, "Service Unavailable"));
+            api.unavailable = false;
+            api.late = true;
+            click(a.root, "立即刷新状态");
+            await(() -> !a.p2.syncing);
+            assertEquals("CLOSED", a.p2.payOutcome);
+            assertNull(find(a.root, "支付成功"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "原路退回"));
+            screenshot(a.root, "p4_checkout_timeout");
+            a.p2.payResult = null;
+            a.p2.payOutcome = "PENDING";
+            a.p2.rechecks = 2;
+            a.render();
+            assertNotNull(find(a.root, "主动查单中 · 第 2/3 次核对"));
+            screenshot(a.root, "p4_checkout_polling");
+        }
+    }
+
+    @Test public void acP4App03_successAfterTwoPending() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            PaymentApi api = new PaymentApi();
+            api.successAt = 3;
+            a.api = api;
+            a.order = Phase2TestSupport.sampleOrder("SY202612300018", "PENDING_PAYMENT");
+            CashierScreens.openCashier(a, true);
+            await(() -> !a.reading);
+            a.launcher = (activity, provider, params) -> PaymentChannelLauncher.Result.LAUNCHED;
+            click(a.root, "微信支付 ¥89.00");
+            await(() -> a.p2.awaitingReturn);
+            controller.pause().resume();
+            for (int i = 0; i < 2; i++) {
+                await(() -> !a.p2.syncing);
+                shadowOf(Looper.getMainLooper()).idleFor(2, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            await(() -> !a.p2.syncing);
+            assertEquals(3, api.calls);
+            assertNotNull(find(a.root, "支付成功"));
+            screenshot(a.root, "p4_checkout_success");
+        }
+    }
+
+    @Test public void acP4App04_logisticsSourcesAndRefreshFailure() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            a.api = new Api("", "", "http://127.0.0.1:1") {
+                @Override JSONObject call(String method, String path, JSONObject body, String token) throws java.io.IOException {
+                    throw new Failure(503, json("code", "KD100_504"));
+                }
+            };
+            JSONObject info = Phase2TestSupport.sampleOrder("SY202612300018", "SHIPPED")
+                    .put("logistics_company", "顺丰速运").put("logistics_no", "SF1692847503128")
+                    .put("logistics_status", "IN_TRANSIT").put("shipped_at", "2026-12-30T11:30:00+08:00");
+            var local = new org.json.JSONArray()
+                    .put(json("occurred_at", "2026-12-30T11:30:00+08:00", "event_status", "IN_TRANSIT",
+                            "description", "商家已发货，交由顺丰速运揽收"))
+                    .put(json("occurred_at", "2026-12-30T10:20:00+08:00", "event_status", "PENDING",
+                            "description", "仓库已完成打包出库"));
+            a.order = a.p2.logistics = info;
+            a.p2.syncedAt = a.p2.orderSyncedAt = "14:32";
+            for (String source : new String[]{"LOCAL", "THIRD_PARTY", "LOCAL_FALLBACK"}) {
+                boolean fallback = source.equals("LOCAL_FALLBACK"), live = source.equals("THIRD_PARTY");
+                var events = new org.json.JSONArray();
+                if (live) events.put(json("time", "2026-12-30 14:32:00", "description", "快件已到达杭州西湖分拨中心",
+                        "source", "KUAIDI100", "status", "在途"));
+                info.put("track_source", source).put("degraded", fallback)
+                        .put("events", events.put(local.get(0)).put(local.get(1)));
+                String badge = live ? "快递100 · 实时轨迹" : fallback ? "本地节点 · 降级展示" : "商家登记轨迹";
+                a.show(ORDER);
+                assertNotNull(find(a.root, badge));
+                for (String action : new String[]{"查看物流", "确认收货", "申请退货退款"})
+                    assertTrue(find(a.root, action).isEnabled());
+                a.show(LogisticsScreen.LOGISTICS);
+                assertNotNull(find(a.root, badge));
+                assertEquals(fallback, find(a.root, "重试") != null);
+                assertNotNull(find(a.root, "商家已发货，交由顺丰速运揽收"));
+                if (live) assertNotNull(find(a.root, "2026-12-30 14:32:00"));
+                if (live || fallback) screenshot(a.root, "p4_logistics_" + (live ? "realtime" : "fallback"));
+                click(a.root, fallback ? "重试" : "刷新");
+                assertNotNull(find(a.root, badge));
+                await(() -> !a.reading);
+                assertNotNull(find(a.root, badge));
+                assertFalse(Phase2TestSupport.containsText(a.root, "KD100_504"));
+                click(a.root, "复制单号");
+                assertEquals("SF1692847503128", a.getSystemService(android.content.ClipboardManager.class)
+                        .getPrimaryClip().getItemAt(0).getText());
+                assertTrue(find(a.root, "确认收货").isEnabled());
+                assertTrue(find(a.root, "刷新").isEnabled());
             }
         }
     }
@@ -1020,10 +1305,20 @@ public class MallTest {
         }
     }
 
+    private static void sandbox(MainActivity a) throws Exception {
+        click(a.root, "立即支付");
+        await(() -> !a.reading);
+        click(a.root, "沙箱演练支付");
+    }
+
     private static void checkoutP2(MainActivity a, String phone) throws Exception {
+        checkoutProduct(a, phone, "林间帆布包");
+    }
+
+    private static void checkoutProduct(MainActivity a, String phone, String product) throws Exception {
         await(() -> !a.loading);
         assertFalse(a.offline);
-        click(a.root, "加入购物车 林间帆布包");
+        click(a.root, "加入购物车 " + product);
         click(a.root, "购物车 1");
         click(a.root, "去结算");
         account(a, phone, true);
@@ -1048,14 +1343,14 @@ public class MallTest {
             checkoutP2(a, "13800000021");
             click(a.root, "提交订单（待支付）");
             await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
-            click(a.root, "立即支付");
+            sandbox(a);
             assertEquals(CashierScreens.CASHIER, a.screen);
-            assertNotNull(find(a.root, "沙箱演示"));
+            assertNotNull(find(a.root, "仅非生产"));
             Phase2TestSupport.screenshotP2(a.root, "p2_cashier");
 
             // Simulate payment failure first -> then retry MUST use a new client_request_id
-            click(a.root, "沙箱模拟失败通道");
-            click(a.root, "确认支付 ¥69.00");
+            click(a.root, "模拟失败");
+            click(a.root, "沙箱演练支付 ¥69.00");
             String firstReqId = a.p2.lastPayRequestId;
             await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
             assertEquals("FAILED", a.p2.payOutcome);
@@ -1064,8 +1359,9 @@ public class MallTest {
 
             // Retry payment -> succeed
             click(a.root, "重新支付");
+            await(() -> !a.reading);
             assertEquals(CashierScreens.CASHIER, a.screen);
-            click(a.root, "确认支付 ¥69.00");
+            click(a.root, "沙箱演练支付 ¥69.00");
             String secondReqId = a.p2.lastPayRequestId;
             assertNotEquals("失败后重付必须使用新的 client_request_id", firstReqId, secondReqId);
             await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
@@ -1088,8 +1384,8 @@ public class MallTest {
             click(a.root, "提交订单（待支付）");
             await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
             String orderNo = a.order.getString("order_no");
-            click(a.root, "立即支付");
-            click(a.root, "确认支付 ¥69.00");
+            sandbox(a);
+            click(a.root, "沙箱演练支付 ¥69.00");
             await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
             click(a.root, "查看订单详情");
             await(() -> !a.reading && "PAID".equals(a.order.optString("status")));
@@ -1106,6 +1402,8 @@ public class MallTest {
             click(a.root, "查看物流");
             await(() -> !a.reading && LogisticsScreen.LOGISTICS.equals(a.screen));
             assertNotNull(find(a.root, "顺丰速运"));
+            assertNotNull(find(a.root, "快递100 · 实时轨迹"));
+            assertTrue(Phase2TestSupport.containsText(a.root, "已抵达分拨中心"));
             assertTrue(Phase2TestSupport.containsText(a.root, "SF-2026122401"));
             assertTrue(Phase2TestSupport.containsText(a.root, "杭州转运中心已发往目的地"));
             Phase2TestSupport.screenshotP2(a.root, "p2_logistics");
@@ -1133,8 +1431,8 @@ public class MallTest {
             click(a.root, "提交订单（待支付）");
             await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
             String order1 = a.order.getString("order_no");
-            click(a.root, "立即支付");
-            click(a.root, "确认支付 ¥69.00");
+            sandbox(a);
+            click(a.root, "沙箱演练支付 ¥69.00");
             await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
             click(a.root, "查看订单详情");
             await(() -> !a.reading && "PAID".equals(a.order.optString("status")));
@@ -1242,7 +1540,8 @@ public class MallTest {
                     .put("payment_deadline_at", Instant.now().minusSeconds(10).toString());
             CashierScreens.openCashier(a, true);
             assertTrue(Phase2TestSupport.containsText(a.root, "支付已超时，订单已自动取消"));
-            assertFalse(find(a.root, "订单已超时").isEnabled());
+            assertNotNull(find(a.root, "订单支付已超时"));
+            assertNull(find(a.root, "立即支付"));
         }
     }
 
@@ -1277,8 +1576,8 @@ public class MallTest {
             click(a.root, "提交订单（待支付）");
             await(() -> !a.placing && !a.loading && ORDER.equals(a.screen));
             String rejOrderNo = a.order.getString("order_no");
-            click(a.root, "立即支付");
-            click(a.root, "确认支付 ¥69.00");
+            sandbox(a);
+            click(a.root, "沙箱演练支付 ¥69.00");
             await(() -> !a.busy && CashierScreens.PAY_RESULT.equals(a.screen));
             click(a.root, "查看订单详情");
             await(() -> !a.reading && "PAID".equals(a.order.optString("status")));

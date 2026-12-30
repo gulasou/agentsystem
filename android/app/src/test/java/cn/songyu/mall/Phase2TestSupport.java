@@ -27,7 +27,7 @@ import static org.robolectric.Shadows.shadowOf;
 final class Phase2TestSupport {
     static void screenshotP2(View view, String name) throws Exception {
         shadowOf(android.os.Looper.getMainLooper()).idle();
-        File dir = new File("build/phase2-screenshots");
+        File dir = new File(System.getProperty("java.io.tmpdir"), "songyu-p2-screenshots");
         if (!dir.exists()) assertTrue(dir.mkdirs());
         int w = 1170, h = 2532;
         view.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),

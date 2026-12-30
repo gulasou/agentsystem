@@ -3,7 +3,7 @@ package cn.songyu.mall;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
-import android.view.Gravity;
+import android.view.View;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -22,7 +22,8 @@ final class DebugEnvScreen {
             "https://staging.songyu.example", "https://api.songyu.example"};
     private static final String[] PATHS = {"/healthz", "/readyz"};
     private final MainActivity activity;
-    private final TextView[] presets = new TextView[4], results = new TextView[2];
+    private final TextView[] presets = new TextView[4];
+    private final LinearLayout[] results = new LinearLayout[2];
     private TextView save, check, hint;
     private EditText input;
     private int pending;
@@ -39,10 +40,17 @@ final class DebugEnvScreen {
         activity.gap(activity.page, 16);
         LinearLayout card = activity.card(), row = activity.box(true, 0);
         activity.outline(card, SANDBOX_BG, SANDBOX_BORDER, 14);
-        activity.flex(row, activity.label("开发者环境（Debug）", 15, SANDBOX_FG, true));
+        row.addView(activity.label("开发者环境（Debug）", 15, SANDBOX_FG, true));
+        activity.gap(row, 6);
         row.addView(Phase2Ui.sandboxBadge(activity, "DEBUG"));
-        card.addView(row);
         String base = activity.api.baseUrl;
+        activity.flex(row, new View(activity));
+        View dot = new View(activity);
+        activity.round(dot, URLS[2].equals(base) ? WARN : URLS[3].equals(base) ? DONE_FG : SANDBOX_FG, 4);
+        row.addView(dot, activity.dp(8), activity.dp(8));
+        activity.gap(row, 8);
+        row.addView(activity.label(">", 15, SANDBOX_FG, true));
+        card.addView(row);
         card.addView(activity.label(category(base) + " · " + base, 12, SANDBOX_FG, false));
         card.setOnClickListener(view -> activity.show(TITLE));
     }
@@ -101,17 +109,17 @@ final class DebugEnvScreen {
         LinearLayout probes = activity.card(), row = activity.box(true, 0);
         activity.flex(row, activity.label("连通性自检", 15, INK, true));
         check = activity.button("立即检测", false, this::probe);
-        row.addView(check);
+        check.setTextSize(12);
+        check.setPadding(activity.dp(11), 0, activity.dp(11), 0);
+        row.addView(check, WRAP_CONTENT, activity.dp(30));
         probes.addView(row);
         for (int index = 0; index < results.length; index++) {
             activity.gap(probes, 8);
-            results[index] = activity.label("", 12, MUTED, true);
-            int pad = activity.dp(10);
-            results[index].setPadding(pad, pad, pad, pad);
-            results[index].setGravity(Gravity.CENTER_VERTICAL);
-            results[index].setFontFeatureSettings("tnum");
+            results[index] = activity.box(false, 10);
             probes.addView(results[index]);
         }
+        TextView guidance = activity.label("请先修正上方服务地址，校验通过后方可发起连通性自检", 11, FAINT, false);
+        probes.addView(guidance);
         LinearLayout bar = Phase2Ui.stickyBar(activity);
         Phase2Ui.addWeighted(activity, bar, Phase2Ui.ghostButton(activity, "恢复默认", () -> apply(true)), .95f, false);
         activity.gap(bar, 10);
@@ -129,24 +137,52 @@ final class DebugEnvScreen {
                 boolean picked = URLS[index].equals(value);
                 activity.outline(presets[index], picked ? LIGHT : WHITE, picked ? GREEN : LINE, 16);
             }
-            save.setEnabled(valid);
-            activity.round(save, valid ? GREEN : 0xffdce3de, 24);
-            check.setEnabled(valid && pending == 0);
+            enable(save, valid);
+            enable(check, valid && pending == 0);
+            guidance.setVisibility(valid ? View.GONE : View.VISIBLE);
             for (int index = 0; index < results.length; index++) result(index, "待检测", MUTED, READONLY_BG, LINE);
         });
         input.setText(base);
     }
 
+    private void enable(TextView button, boolean enabled) {
+        button.setEnabled(enabled);
+        button.setClickable(enabled);
+        button.setTextColor(enabled ? (button == save ? WHITE : GREEN) : 0xff55645d);
+        if (enabled) activity.round(button, button == save ? GREEN : LIGHT, 24);
+        else activity.outline(button, 0xffe6ece8, 0xffd2dbd5, 24);
+    }
+
     private void result(int index, String message, int color, int background, int border) {
-        TextView row = results[index];
-        row.setText("●  GET " + PATHS[index] + "    " + message);
-        row.setTextColor(color);
-        activity.outline(row, background, border, 12);
+        LinearLayout card = results[index], row = activity.box(true, 0);
+        card.removeAllViews();
+        activity.outline(card, background, border, 12);
+        View dot = new View(activity);
+        activity.round(dot, color, 4);
+        row.addView(dot, activity.dp(8), activity.dp(8));
+        activity.gap(row, 8);
+        TextView path = activity.label("GET " + PATHS[index], 13, INK, true);
+        path.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        activity.flex(row, path);
+        TextView status = activity.label(message, 12, color, true);
+        status.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        status.setSingleLine();
+        row.addView(status);
+        card.addView(row);
+        if (color == RED) {
+            TextView summary = activity.label(index == 1 && message.contains(" · 503 · ")
+                    ? "服务依赖未就绪（数据库或上游通道检查未通过），请核对后端就绪配置后重试"
+                    : "服务暂时无法连接，请检查地址与网络后重试", 11, FAIL_SUB, false);
+            summary.setPadding(activity.dp(16), activity.dp(6), 0, 0);
+            summary.setLineSpacing(0, 1.4f);
+            card.addView(summary);
+        }
     }
 
     private void probe() {
         String base = input.getText().toString();
-        check.setEnabled(false);
+        if (!ServiceUrl.valid(base) || pending != 0) return;
+        enable(check, false);
         check.setText("检测中…");
         pending = PATHS.length;
         for (int index = 0; index < PATHS.length; index++) {
@@ -160,7 +196,7 @@ final class DebugEnvScreen {
                     if (!(position == 0 ? "ok" : "ready").equals(state)) error = "服务未就绪";
                 } catch (IOException | JSONException exception) {
                     Api.Failure failure = Api.Failure.from(exception);
-                    error = failure.status > 0 ? String.valueOf(failure.status) : errorMessage(failure);
+                    error = failure.status > 0 ? String.valueOf(failure.status) : "连接异常";
                 }
                 String elapsed = " · " + (System.nanoTime() - start) / 1_000_000 + " ms";
                 String reason = error;
@@ -171,7 +207,7 @@ final class DebugEnvScreen {
                     }
                     if (--pending == 0) {
                         check.setText("立即检测");
-                        check.setEnabled(ServiceUrl.valid(input.getText().toString()));
+                        enable(check, ServiceUrl.valid(input.getText().toString()));
                     }
                 });
             });

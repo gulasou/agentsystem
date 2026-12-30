@@ -1,5 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="com.tencent.mm" />
+        <package android:name="com.eg.android.AlipayGphone" />
+    </queries>
     <application android:allowBackup="false" android:label="松屿商城"
         android:icon="@drawable/pine" android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Mall">

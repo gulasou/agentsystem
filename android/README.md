@@ -12,13 +12,13 @@
 
 ## 使用范围
 
-- 不收款、不收集地址、不扣库存、不实际发货。新订单按 App 安装生成的随机凭证区分顾客。卸载或清除数据后无法找回原订单。会话在当前页面进程中保留，最近一张工单的查询凭证按店铺保存在本机。
+- 订单使用登录账号、收货地址和库存。仅在隔离环境使用演示数据，接入真实商户后微信和支付宝可能产生实际扣款。会话在当前页面进程中保留，最近一张工单的查询凭证按店铺保存在本机。
 - 默认使用本地客服规则与商家维护的物流。千问和外部物流配置沿用根目录 `acceptance.md`，密钥留在服务端。
-- 本地调试签名，仅供测试。请勿将 8075 端口直接暴露到公网。
+- Debug 使用本地调试签名，仅供测试。请勿将 8075 端口直接暴露到公网。
 
 ## 重新构建与测试
 
-在项目根目录用 PowerShell 运行。联调使用临时双库、随机回环端口与沙箱密钥，完成后自动停服。首次运行需要联网获取测试依赖。
+在项目根目录用 PowerShell 运行。联调使用临时双库、动态密钥与回环模拟网关，完成后自动停服。首次运行需要联网获取测试依赖。
 
 ```powershell
 $env:JAVA_HOME = 'D:\AndroidBuildTools\jdk-21'
@@ -29,10 +29,11 @@ $env:GRADLE_USER_HOME = 'D:\AndroidBuildTools\gradle-home'
 .\.venv\Scripts\python.exe -X utf8 -B android\check.py
 ```
 
-界面测试由 Robolectric 运行，三期截图保存在 `android/app/build/phase3-screenshots`。直接运行 Gradle 单元测试会跳过需要临时服务的用例。
+界面测试由 Robolectric 运行。运行 `android/check.py` 和下方 Release 单测后，四期截图位于 `%TEMP%\songyu-p4-screenshots`。直接运行 Gradle 单元测试会跳过需要临时服务的用例。
 
 ## 服务地址与发布门禁
 
 - Debug 默认 `http://127.0.0.1:8075`，可通过 `MALL_DEBUG_BASE_URL` 覆盖。账号与设置 → 开发者环境可检测存活与就绪状态；保存或恢复默认会清空本机账号、购物车和会话。明文仅允许 127.0.0.1、10.0.2.2、localhost。
 - Release 必须设置 `MALL_API_BASE_URL`，仅允许公网 HTTPS 地址、系统 CA，无调试入口。两个变量均按 Gradle 命令行 `-P`、`gradle.properties`、同名环境变量的顺序读取。
-- 构建验证示例：`.\android\gradlew.bat -p android "-PMALL_API_BASE_URL=https://api.songyu.example" verifyReleaseApiBaseUrl assembleRelease testReleaseUnitTest --tests "*acP3Ui01*"`。示例域名不提供实际服务，生成的 Release APK 未签名。
+- Release 单测示例 `.\android\gradlew.bat -p android "-PMALL_API_BASE_URL=https://api.songyu.example" testReleaseUnitTest`。示例域名不提供实际服务。
+- 正式打包前按 [签名指引](../deploy/android-release-signing.md) 在仓库外保存密钥库，设置 `MALL_RELEASE_STORE_FILE`、`MALL_RELEASE_STORE_PASSWORD`、`MALL_RELEASE_KEY_ALIAS`、`MALL_RELEASE_KEY_PASSWORD`，同名 Gradle 属性优先。请勿将凭据写入项目文件。运行 `.\android\gradlew.bat -p android assembleRelease` 后验签并单独保管对应的 `app/build/outputs/mapping/release/mapping.txt`。
