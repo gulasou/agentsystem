@@ -27,7 +27,7 @@ class LogisticsProvider(ABC):
             fail(422, "INVALID_LOGISTICS_INFO", "承运商需 2–40 字，运单号需 6–40 位字母、数字或连字符")
 
     @abstractmethod
-    def query_tracks(self, company, tracking_no, local_events, phone=""): ...
+    def query_tracks(self, company, tracking_no, local_events, phone="", store_id="", order_no=""): ...
 
     def verify_webhook(self, headers, raw_body):
         fail(501, "PROVIDER_NOT_IMPLEMENTED", "物流回调尚未接入")
@@ -36,7 +36,7 @@ class LogisticsProvider(ABC):
 class ManualLogisticsProvider(LogisticsProvider):
     provider_name = "MANUAL"
 
-    def query_tracks(self, company, tracking_no, local_events, phone=""):
+    def query_tracks(self, company, tracking_no, local_events, phone="", store_id="", order_no=""):
         return dict(events=local_events, track_source="LOCAL", degraded=False)
 
 
@@ -53,7 +53,7 @@ class ThirdPartyLogisticsProvider(LogisticsProvider):
     def fetch_tracks(self, company, tracking_no):
         raise NotImplementedError
 
-    def query_tracks(self, company, tracking_no, local_events, phone=""):
+    def query_tracks(self, company, tracking_no, local_events, phone="", store_id="", order_no=""):
         future = pool.submit(self.fetch_tracks, company, tracking_no)
         try:
             events = future.result(timeout=self.timeout)
@@ -82,6 +82,9 @@ def merged(remote, local):
             stamp = stamp.replace(tzinfo=timezone(timedelta(hours=8)))
         events[stamp, event["description"].strip()] = event
     return [events[key] for key in sorted(events, reverse=True)]
+
+
+MOBILE = re.compile(r"(?<!\d)(1[3-9][0-9])[\s-]*[0-9]{4}[\s-]*([0-9]{4})(?!\d)")
 
 
 class Kuaidi100Provider(LogisticsProvider):
@@ -125,14 +128,16 @@ class Kuaidi100Provider(LogisticsProvider):
             raise ValueError("tracking")
         events = []
         for item in reply["data"]:
-            if not isinstance(item["context"], str) or not item["context"].strip():
+            text = item.get("context") or item.get("description")
+            if not isinstance(text, str) or not text.strip():
                 raise ValueError("tracking")
             datetime.fromisoformat(item["ftime"])
             state = str(item.get("status") or reply.get("state", "0"))
-            events.append(dict(time=item["ftime"], description=item["context"], status=STATES.get(state, state), source="KUAIDI100"))
+            events.append(dict(time=item["ftime"], description=MOBILE.sub(r"\1****\2", text),
+                               status=STATES.get(state, state), source="KUAIDI100"))
         return events
 
-    def cached(self, key, phone):
+    def cached(self, key):
         timeout = float(os.getenv("KUAIDI100_TIMEOUT_SECONDS", "3"))
         limit = max(1, int(os.getenv("KUAIDI100_CACHE_MAX_ITEMS", "1024")))
         ttl = float(os.getenv("KUAIDI100_CACHE_TTL_SECONDS", "300"))
@@ -145,7 +150,7 @@ class Kuaidi100Provider(LogisticsProvider):
             future = self.pending.get(key)
             if not future:
                 self.counts["misses"] += 1
-                future = self.pending[key] = pool.submit(self.fetch_tracks, *key, phone, timeout)
+                future = self.pending[key] = pool.submit(self.fetch_tracks, *key[2:], timeout)
         try:
             events = future.result(timeout=timeout)
         except Exception:
@@ -160,13 +165,14 @@ class Kuaidi100Provider(LogisticsProvider):
                     self.cache.popitem(last=False)
         return events
 
-    def query_tracks(self, company, tracking_no, local_events, phone=""):
+    def query_tracks(self, company, tracking_no, local_events, phone="", store_id="", order_no=""):
         try:
             code = CODES.get((company or "").strip().lower())
             if not code:
                 logging.info("Tracking unavailable: unsupported carrier")
             elif tracking_no and not self.validate_config(os.getenv("RAG_ENV", "development")):
-                events = self.cached((code, tracking_no), phone)
+                verifier = re.sub(r"[^0-9]", "", phone)[-4:] if code == "shunfeng" else ""
+                events = self.cached((store_id, order_no, code, tracking_no, verifier))
                 if events is not None:
                     return dict(events=merged(events, local_events), track_source="THIRD_PARTY", degraded=False)
         except Exception:

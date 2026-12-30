@@ -169,7 +169,7 @@ class WechatPayProvider(Gateway):
             if kind in ("REFUND.SUCCESS", "REFUND.ABNORMAL", "REFUND.CLOSED"):
                 if data.get("mchid") != setting("WECHAT_MCH_ID") or data["refund_status"] != kind.split(".")[1]:
                     mismatch()
-                return self.refund_data(data, data["refund_status"])
+                return dict(callback_id=event["id"], **self.refund_data(data, data["refund_status"]))
             mismatch()
         except (ValueError, TypeError, KeyError, AttributeError, IndexError):
             invalid_signature()
@@ -246,7 +246,8 @@ class AlipayProvider(Gateway):
     def payment(self, data):
         state = data["trade_status"]
         if state in ("WAIT_BUYER_PAY", "TRADE_CLOSED"):
-            return dict(status="PENDING" if state == "WAIT_BUYER_PAY" else "CLOSED")
+            return dict(status="PENDING" if state == "WAIT_BUYER_PAY" else "CLOSED",
+                        out_trade_no=data.get("out_trade_no"), provider_trade_no=data.get("trade_no"))
         if state not in ("TRADE_SUCCESS", "TRADE_FINISHED"):
             mismatch()
         paid_at = data.get("gmt_payment") or data.get("send_pay_date")

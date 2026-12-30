@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -14,12 +15,15 @@ sys.path.insert(0, str(ROOT))
 
 import merchant
 import migration
+import payment_ownership
 import production
 
 
 def run(command, args):
     try:
         result = command(args)
+    except payment_ownership.Conflict as exc:
+        result = {"ok": False, "error": str(exc)}
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
         result = {"ok": False, "error": type(exc).__name__}
     print(json.dumps(result, ensure_ascii=False, indent=None if getattr(args, "json", False) else 2))
@@ -39,7 +43,7 @@ def inspect_db(path, verify=False):
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in (
             "accounts", "sessions", "customers", "customer_addresses", "settings", "products", "orders", "order_items",
             "order_status_logs", "after_sales", "after_sale_logs", "payment_intents", "payment_transactions",
-            "refund_transactions", "order_shipment_events", "tickets", "conversations", "messages") if name in tables}
+            "refund_transactions", "payment_ownership", "order_shipment_events", "tickets", "conversations", "messages") if name in tables}
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if "store_meta" in tables:
             row = db.execute("SELECT value FROM store_meta WHERE key='schema_version'").fetchone()
@@ -122,11 +126,13 @@ def backup(output, tag="backup", verify_files=True, retention_days=None):
 
 
 def migrate(paths):
-    changes = {}
-    for role, path in paths.items():
-        before = inspect_db(path, True)
-        check(before["schema_version"] <= migration.SCHEMA_VERSION)
-        with production.connect(path, "rw") as db, db:
+    changes, connections = {}, {}
+    with ExitStack() as stack:
+        for role, path in paths.items():
+            before = inspect_db(path, True)
+            check(before["schema_version"] <= migration.SCHEMA_VERSION)
+            db = stack.enter_context(production.connect(path, "rw"))
+            connections[role] = stack.enter_context(db)
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
             check(db.execute("PRAGMA user_version").fetchone()[0] <= migration.SCHEMA_VERSION)
@@ -137,13 +143,19 @@ def migrate(paths):
                     db.row_factory = sqlite3.Row
                     migration.store_schema(db, "" if role == "main" else role.removeprefix("store-"))
                     db.row_factory = None
+                check(db.execute("SELECT value FROM store_meta WHERE key='schema_version'").fetchone()
+                      == (str(migration.SCHEMA_VERSION),))
             else:
                 db.execute("SELECT messages_json FROM tickets LIMIT 0")
                 db.execute(f"PRAGMA user_version={migration.SCHEMA_VERSION}")
             production.integrity(db)
             for name, count in before["row_counts"].items():
                 check(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == count)
-        after = inspect_db(path, True)
-        check(after["schema_version"] == migration.SCHEMA_VERSION)
-        changes[role] = dict(before=before["schema_version"], after=migration.SCHEMA_VERSION, row_counts=after["row_counts"])
+            check(db.execute("PRAGMA user_version").fetchone()[0] == migration.SCHEMA_VERSION)
+            changes[role] = dict(before=before["schema_version"], after=migration.SCHEMA_VERSION,
+                                 row_counts=before["row_counts"])
+        branches = ((role.removeprefix("store-"), db) for role, db in connections.items() if role.startswith("store-"))
+        main = connections["main"]
+        changes["main"]["payment_ownership"] = payment_ownership.reconcile(main, branches, upgrade=True)
+        changes["main"]["row_counts"]["payment_ownership"] = main.execute("SELECT count(*) FROM payment_ownership").fetchone()[0]
     return changes

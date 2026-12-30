@@ -5,6 +5,7 @@ import json
 import re
 
 import merchant
+import payment_ownership
 import shop
 import tickets
 
@@ -216,8 +217,7 @@ def upgrade_store(db):
     for name in ("provider_channel", "provider_out_trade_no"):
         if name not in columns:
             db.execute(f"ALTER TABLE payment_intents ADD COLUMN {name} TEXT")
-    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_provider_out_trade_no
-                  ON payment_intents(provider_out_trade_no) WHERE provider_out_trade_no IS NOT NULL""")
+    payment_ownership.intent_index(db, create="provider_out_trade_no" not in columns)
     db.execute("""INSERT INTO store_meta VALUES('schema_version',?,?) ON CONFLICT(key) DO UPDATE
                   SET value=excluded.value,updated_at=excluded.updated_at WHERE value<>excluded.value""",
                (str(SCHEMA_VERSION), now()))
@@ -271,6 +271,10 @@ def initialize():
         stores = db.execute("SELECT store_id FROM accounts WHERE store_id<>''").fetchall()
     for row in stores:
         merchant.initialize(merchant.Store(row["store_id"]))
+    paths = {"store-" + row[0]: merchant.Store(row[0]).db_path for row in stores}
+    with merchant.database(merchant.account_path()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        payment_ownership.reconcile(db, payment_ownership.branches(paths), upgrade=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Offline AC-P4 checks. Run python -B test_phase4.py with local, disposable databases."""
 from base64 import b64decode, b64encode
+from concurrent.futures import ThreadPoolExecutor
 import asyncio
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -92,6 +93,11 @@ class MockGateway(BaseHTTPRequestHandler):
         if case.fault == "json":
             return b"{"
         row = dict(ftime="2099-01-01 12:00:00", context="已抵达分拨中心")
+        if case.fault == "recipient":
+            time.sleep(.1)
+            if json.loads(fields["param"])["phone"] != ADDRESS["recipient_phone"][-4:]:
+                return b'{"returnCode":"500"}'
+            row["context"] = "A专属 13812345678 / 138 1234 5678 / 138-1234-5678 单号9138123456780"
         return json.dumps(dict(status="200", state="0", returnCode="500" if case.fault == "code" else "200",
                                data=[{}] if case.fault == "data" else [row, row])).encode()
 
@@ -331,13 +337,18 @@ class PhaseFour(PaymentFixture):
             event = uuid4().hex
             self.notify(row, event)
             self.notify(row, event)
-            self.notify(row, expected=409, code="PAYMENT_CALLBACK_CONFLICT")
+            self.rejected(lambda **kw: self.notify(row, **kw))
         self.assertEqual(self.count("payment_transactions"), 2)
+        self.cli("preflight_check", "--env", "development", "--json")
 
-    def test_AC_P4_PAY_02_03_branch_and_pending(self):
+    def branch_intent(self, channel):
         path = ORDERS.replace("default", self.sid)
         number = self.api(path, self.cart(item("P-90")), self.a, expected=201)["order_no"]
-        row = self.api(f"{path}/{number}/payment-intents", dict(client_request_id=uuid4().hex, provider=ALI), self.a, expected=201)
+        return self.api(f"{path}/{number}/payment-intents", dict(client_request_id=uuid4().hex, provider=channel), self.a, expected=201)
+
+    def test_AC_P4_PAY_02_03_branch_and_pending(self):
+        row = self.branch_intent(ALI)
+        path, number = ORDERS.replace("default", self.sid), row["order_no"]
         self.ali_state = "WAIT_BUYER_PAY"
         reply = self.api(f"{path}/{number}/payment/sync", {}, self.a)
         self.assertEqual((reply["order_status"], reply["payment_status"], reply["synced_from_provider"]),
@@ -346,6 +357,89 @@ class PhaseFour(PaymentFixture):
         self.notify(row)
         self.assertEqual(self.api(f"{path}/{number}", token=self.a)["status"], "PAID")
         self.assertEqual(self.count("payment_transactions"), 0)
+
+    def hashes(self):
+        return {p.name: hashlib.sha256(p.read_bytes()).digest() for p in self.root.glob("*.db")}
+
+    def rejected(self, send):
+        before = self.hashes()
+        with self.assertLogs(level="WARNING") as logs:
+            send(expected=409, code="PAYMENT_CALLBACK_CONFLICT")
+        self.assertIn("PAYMENT_CALLBACK_CONFLICT", str(logs.output))
+        self.assertEqual(before, self.hashes())
+
+    def test_AC_P4_PAY_04_ambiguous(self):
+        for channel in (ALI, WX):
+            with self.subTest(channel=channel):
+                self.trade = uuid4().hex
+                main, other = self.create(channel), self.branch_intent(channel)
+                self.query("UPDATE payment_intents SET provider_out_trade_no=? WHERE intent_id=?",
+                           (other["provider_out_trade_no"], main["intent_id"]))
+                self.rejected(lambda **kw: self.notify(other, **kw))
+                self.rejected(lambda **kw: self.sync(main, **kw))
+                self.rejected(lambda **kw: self.notify(main, **kw))
+
+    def test_AC_P4_PAY_04_cross_store_keys(self):
+        for channel in (ALI, WX):
+            main, other = self.create(channel), self.branch_intent(channel)
+            event, trade = uuid4().hex, uuid4().hex
+            self.notify(main, event, trade)
+            for callback, transaction in ((event, uuid4().hex), (uuid4().hex, trade), (event, trade)):
+                with self.subTest(channel=channel, callback=callback == event, trade=transaction == trade):
+                    self.rejected(lambda **kw: self.notify(other, callback, transaction, **kw))
+            self.trade = trade
+            self.rejected(lambda **kw: self.api(ORDERS.replace("default", self.sid) + "/" + other["order_no"]
+                                                + "/payment/sync", {}, self.a, **kw))
+            self.notify(other, trade=uuid4().hex)
+            self.assertEqual(self.api(ORDERS.replace("default", self.sid) + "/" + other["order_no"], token=self.a)["status"], "PAID")
+        self.assertEqual(self.count("payment_transactions"), 2)
+
+    def test_AC_P4_PAY_04_atomic_sandbox(self):
+        main, other = self.create("SANDBOX"), self.branch_intent("SANDBOX")
+        event = self.event(main["order_no"])
+        branch_event = event | dict(order_no=other["order_no"], store_id=self.sid)
+        gate = threading.Barrier(2)
+        def send(data):
+            gate.wait(5)
+            return self.hook(data, expected=None)[0]
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(send, (event, branch_event))), [200, 409])
+        self.assertEqual(len(self.query("SELECT 1 FROM payment_ownership WHERE callback_id IS NOT NULL")), 1)
+        self.cli("preflight_check", "--env", "development", "--json")
+
+    def test_AC_P4_PAY_04_unsettled_notices(self):
+        main, other = self.create(ALI), self.branch_intent(ALI)
+        event = uuid4().hex
+        self.notify(main, event)
+        for self.ali_state in ("WAIT_BUYER_PAY", "TRADE_CLOSED"):
+            self.rejected(lambda **kw: self.notify(other, event, uuid4().hex, **kw))
+            self.rejected(lambda **kw: self.notify(other, **kw))
+
+    def test_AC_P4_PAY_05_branch_refund(self):
+        self.pending = True
+        other = self.branch_intent(WX)
+        branch = self.root / f"merchant.{self.sid}.db"
+        self.notify(other)
+        self.notify(other, trade=uuid4().hex)
+        refund, = self.query("SELECT * FROM refund_transactions", path=branch)
+        self.api(RECON.replace("default", self.sid) + "/refunds/" + refund["refund_id"] + "/execute", {}, self.branch)
+        data = dict(self.refunds[refund["idempotency_key"]], refund_status="SUCCESS", mchid=self.config["WECHAT_MCH_ID"])
+        event = uuid4().hex
+        self.rejected(lambda **kw: self.wx_notice(dict(data, out_refund_no=uuid4().hex), event, "REFUND.SUCCESS", **kw))
+        main = self.create(WX)
+        self.notify(main, trade=uuid4().hex)
+        self.notify(main, trade=uuid4().hex)
+        key = self.query("SELECT idempotency_key FROM refund_transactions")[0]["idempotency_key"]
+        self.query("UPDATE refund_transactions SET idempotency_key=?", (data["out_refund_no"],))
+        self.rejected(lambda **kw: self.wx_notice(data, event, "REFUND.SUCCESS", **kw))
+        self.query("UPDATE refund_transactions SET idempotency_key=?", (key,))
+        used = self.query("SELECT callback_id FROM payment_transactions LIMIT 1")[0]["callback_id"]
+        self.rejected(lambda **kw: self.wx_notice(data, used, "REFUND.SUCCESS", **kw))
+        for _ in range(2):
+            self.wx_notice(data, event, "REFUND.SUCCESS")
+        self.assertEqual(self.query("SELECT status FROM refund_transactions", path=branch)[0]["status"], "SUCCEEDED")
+        self.assertEqual(self.query("SELECT status FROM refund_transactions")[0]["status"], "PENDING")
+        self.cli("preflight_check", "--env", "development", "--json")
 
     def test_AC_P4_PAY_04_sync_ledger_exception(self):
         for channel in (WX, ALI):
@@ -365,8 +459,8 @@ class PhaseFour(PaymentFixture):
             event = uuid4().hex
             self.notify(row, event)
             before, stock = self.order(row["order_no"]), self.stock()
-            self.notify(row, event, uuid4().hex, expected=409, code="PAYMENT_CALLBACK_CONFLICT")
-            self.notify(row, expected=409, code="PAYMENT_CALLBACK_CONFLICT")
+            self.rejected(lambda **kw: self.notify(row, event, uuid4().hex, **kw))
+            self.rejected(lambda **kw: self.notify(row, **kw))
             self.notify(row, trade=uuid4().hex, amount=780)
             after = self.order(row["order_no"])
             self.assertEqual(after["duplicate_payment"]["status"], "DUPLICATE_PAID_PENDING_REFUND")
@@ -512,6 +606,47 @@ class PhaseFour(PaymentFixture):
             self.tracks(number)
         self.assertEqual(len(self.calls), 4)
 
+    def test_AC_P4_LOG_02_recipients(self):
+        first = self.shipment()
+        address = self.address(self.b, recipient_phone="13800000002")
+        second = self.api(ORDERS, self.cart(address=address), self.b, expected=201)["order_no"]
+        self.hook(self.event(second))
+        self.ship(second)
+        self.fault = "recipient"
+        def fetch(i):
+            return self.api(f"{ORDERS}/{(first, second)[i]}/logistics", token=(self.a, self.b)[i])
+        for mode in ("hot", "cooldown", "concurrent"):
+            with self.subTest(mode=mode):
+                self.cache.reset()
+                self.track_requests.clear()
+                if mode == "concurrent":
+                    with ThreadPoolExecutor(2) as pool:
+                        a, b = pool.map(fetch, (0, 1))
+                elif mode == "hot":
+                    a, b = fetch(0), fetch(1)
+                else:
+                    b, a = fetch(1), fetch(0)
+                self.assertEqual([a["track_source"], b["track_source"]], ["THIRD_PARTY", "LOCAL_FALLBACK"])
+                self.assertTrue(b["degraded"])
+                self.assertNotIn("A专属", str(b["events"]))
+                self.assertEqual(fetch(1), b)
+                self.assertCountEqual([r["phone"] for r in self.track_requests], ["0001", "0002"])
+
+    def test_AC_P4_LOG_02_mask(self):
+        number = self.shipment()
+        self.fault = "recipient"
+        logistics, order = self.tracks(number), self.order(number)
+        self.assertEqual(order["address_snapshot"]["recipient_phone"], ADDRESS["recipient_phone"])
+        for events in (logistics["events"], order["events"], next(iter(self.cache.cache.values()))[1]):
+            self.assertEqual(events[0]["description"], "A专属 138****5678 / 138****5678 / 138****5678 单号9138123456780")
+
+    def test_AC_P4_LOG_02_scope(self):
+        number = TRACK["logistics_no"]
+        for store, order, phone in (("default", "one", "0001"), (self.sid, "one", "0001"),
+                                    (self.sid, "two", "0001"), (self.sid, "two", "0002")):
+            self.cache.query_tracks("顺丰", number, [], phone, store, order)
+        self.assertEqual(len(self.track_requests), 4)
+
     def test_AC_P4_LOG_03_fallback(self):
         number = self.shipment()
         with patch.dict(os.environ, RAG_LOGISTICS_PROVIDER="manual"):
@@ -550,12 +685,16 @@ class PhaseFour(PaymentFixture):
         for name in ("caddy/Caddyfile.example", "nginx/songyu-mall.conf.example", "README.md"):
             self.assertIn("127.0.0.1:8075", (ROOT / "deploy" / name).read_text(encoding="utf-8"))
 
-    def test_AC_P4_OPS_02_preflight(self):
+    def production_config(self):
         config = self.config | environment(self.root) | dict(RAG_ENV="production", RAG_PAYMENT_WEBHOOK_SECRET=self.key,
                     RAG_PAYMENT_ENABLED_PROVIDERS="wechat_pay,alipay", RAG_PAYMENT_SANDBOX_ENABLED="0")
         for name in config:
             if name.endswith("_URL") and config[name]:
                 config[name] = "https://gateway.test/" + name
+        return config
+
+    def test_AC_P4_OPS_02_preflight(self):
+        config = self.production_config()
         path = self.root / "production.env"
         def check(values, ok):
             path.write_text("\n".join(f"{name}={value}" for name, value in values.items()), encoding="utf-8")
@@ -573,6 +712,55 @@ class PhaseFour(PaymentFixture):
                             ("WECHAT_PLATFORM_CERT_SERIAL_NO", ""), ("ALIPAY_NOTIFY_URL", "http://mall.test")):
             with self.subTest(field=name):
                 self.assertIn(name, check(config | {name: value}, False)["errors"])
+
+    def test_AC_P4_OPS_02_wrong_index(self):
+        import production
+        with patch.dict(os.environ, self.production_config()):
+            self.assertEqual(production.preflight("production"), [])
+        self.query("DROP INDEX idx_pi_provider_out_trade_no")
+        self.query("CREATE UNIQUE INDEX idx_pi_provider_out_trade_no ON payment_intents(intent_id) WHERE intent_id IS NOT NULL")
+        with patch.dict(os.environ, self.production_config()):
+            self.assertIn("idx_pi_provider_out_trade_no", production.preflight("production"))
+            self.cli("preflight_check", "--env", "production", "--json", ok=False)
+        self.cli("db_migrate", "--dry-run", ok=False)
+
+    def test_AC_P4_OPS_02_index_drift(self):
+        branch = self.root / f"merchant.{self.sid}.db"
+        for path, name, change in (
+                (branch, "idx_pi_provider_out_trade_no", ("NOT NULL", "NULL")),
+                (branch, "idx_pi_provider_out_trade_no", ("UNIQUE ", "")),
+                (None, "idx_owner_callback_id", ("provider,callback_id", "callback_id,provider")),
+                (None, "idx_owner_provider_trade_no", ("NOT NULL", "NULL")),
+                (None, "idx_owner_out_refund_no", ("UNIQUE ", ""))):
+            with self.subTest(index=name, change=change):
+                sql = self.query("SELECT sql FROM sqlite_master WHERE name=?", (name,), path)[0]["sql"]
+                self.query("DROP INDEX " + name, path=path)
+                self.query(sql.replace(*change), path=path)
+                self.assertIn(name, self.cli("preflight_check", "--env", "development", "--json", ok=False)["errors"])
+                self.assertEqual(self.cli("db_migrate", "--dry-run", ok=False)["error"], name)
+                self.query("DROP INDEX " + name, path=path)
+                self.query(sql, path=path)
+
+    def test_AC_P4_OPS_02_ownership_conflicts(self):
+        main, other = self.create(ALI), self.branch_intent(ALI)
+        self.notify(main)
+        self.notify(other, trade=uuid4().hex)
+        branch = self.root / f"merchant.{self.sid}.db"
+        for field in ("provider_out_trade_no", "callback_id", "provider_trade_no"):
+            table = "payment_intents" if field == "provider_out_trade_no" else "payment_transactions"
+            read = f"SELECT {field} FROM {table}"
+            update = f"UPDATE {table} SET {field}=?"
+            original = self.query(read, path=branch)[0][field]
+            self.query(update, (self.query(read)[0][field],), branch)
+            self.assertIn(field + "_conflict", self.cli("preflight_check", "--env", "development", "--json", ok=False)["errors"])
+            self.assertIn(field, self.cli("db_migrate", "--dry-run", ok=False)["error"])
+            before = self.hashes()
+            self.assertIn(field, self.cli("db_migrate", "--apply", "--backup-dir", self.root / "snapshots", ok=False)["error"])
+            self.assertEqual(before, self.hashes())
+            self.query(update, (original,), branch)
+        self.query("UPDATE payment_ownership SET store_id='default' WHERE store_id=?", (self.sid,))
+        self.cli("preflight_check", "--env", "development", "--json", ok=False)
+        self.cli("db_migrate", "--dry-run", ok=False)
 
     def test_AC_P4_OPS_03_deploy(self):
         args = ("preflight_check", "--deploy-check", "--allow-placeholders", "--json")
@@ -599,29 +787,70 @@ class PhaseFour(PaymentFixture):
 
     def test_AC_P4_OPS_03_schema_roundtrip(self):
         self.create("SANDBOX")
-        stores = [self.root / "merchant.db", self.root / f"merchant.{self.sid}.db"]
-        for path in stores:
-            self.query("DROP INDEX idx_pi_provider_out_trade_no", path=path)
-            for column in ("provider_channel", "provider_out_trade_no"):
-                self.query("ALTER TABLE payment_intents DROP COLUMN " + column, path=path)
-            self.query("UPDATE store_meta SET value='3' WHERE key='schema_version'", path=path)
-        for path in self.root.glob("*.db"):
-            self.query("PRAGMA user_version=3", path=path)
+        self.hook(self.event(self.place()))
+        self.roundtrip(3, 1)
+        self.assertNotIn("provider_out_trade_no", [row["name"] for row in self.query("PRAGMA table_info(payment_intents)")])
+
+    def test_AC_P4_OPS_03_old_v4(self):
+        row = self.branch_intent(WX)
+        self.notify(row)
+        self.notify(row, trade=uuid4().hex)
+        self.notify(self.create(ALI))
+        self.roundtrip(4, 6)
+
+    def roundtrip(self, version, backfilled):
+        self.api("/auth/register", dict(username="second_store", password=secrets.token_urlsafe(20), name="第二分店"), expected=201)
+        self.query("DROP TABLE payment_ownership")
+        stores = list(self.root.glob("merchant*.db"))
+        self.assertEqual(len(stores), 3)
+        if version == 3:
+            for path in stores:
+                self.query("DROP INDEX idx_pi_provider_out_trade_no", path=path)
+                for column in ("provider_channel", "provider_out_trade_no"):
+                    self.query("ALTER TABLE payment_intents DROP COLUMN " + column, path=path)
+                self.query("UPDATE store_meta SET value='3' WHERE key='schema_version'", path=path)
+            for path in self.root.glob("*.db"):
+                self.query("PRAGMA user_version=3", path=path)
+        def dump():
+            result = {}
+            for path in self.root.glob("*.db"):
+                with self.merchant.database(path) as db:
+                    db.row_factory = None
+                    result[path.name] = list(db.iterdump())
+            return result
+        original = dump()
+        self.assertEqual(len(original), 4)
+        before = self.hashes()
         manifest = self.cli("db_backup", "--output-dir", self.root / "snapshots", "--verify")["manifest"]
         self.cli("db_verify", "--manifest", manifest, "--json")
-        self.cli("db_migrate", "--dry-run")
-        self.assertEqual(self.query("PRAGMA user_version")[0]["user_version"], 3)
-        for _ in range(2):
-            self.cli("db_migrate", "--apply", "--backup-manifest", manifest)
+        plan = self.cli("db_migrate", "--dry-run")["changes"]
+        self.assertEqual(plan["main"]["payment_ownership"], dict(created=True, backfilled=backfilled))
+        self.assertEqual(before, self.hashes())
+        for i in range(2):
+            changes = self.cli("db_migrate", "--apply", "--backup-manifest", manifest)["changes"]
+            if i:
+                self.assertEqual(changes["main"]["payment_ownership"], dict(created=False, backfilled=0))
+                self.assertEqual(migrated, dump())
+            else:
+                self.assertEqual(plan, changes)
+                migrated = dump()
+        self.assertEqual(self.count("payment_ownership"), backfilled)
+        with patch.dict(os.environ, self.production_config()):
+            self.cli("preflight_check", "--env", "production", "--json")
         for path in stores:
             self.assertEqual(self.query("PRAGMA user_version", path=path)[0]["user_version"], 4)
             self.assertTrue(self.query("SELECT 1 FROM sqlite_master WHERE name='idx_pi_provider_out_trade_no'", path=path))
-        self.assertEqual(self.query("SELECT provider_channel,provider_out_trade_no FROM payment_intents"),
-                         [dict(provider_channel=None, provider_out_trade_no=None)])
+        if version == 3:
+            self.assertEqual(self.query("SELECT provider_channel,provider_out_trade_no FROM payment_intents"),
+                             [dict(provider_channel=None, provider_out_trade_no=None)])
+        before = self.hashes()
+        self.cli("db_rollback", "--manifest", manifest, "--dry-run")
+        self.assertEqual(before, self.hashes())
         result = self.cli("db_rollback", "--manifest", manifest, "--confirm-restore")
         self.cli("db_verify", "--manifest", result["emergency_manifest"])
-        self.assertEqual(self.query("PRAGMA user_version")[0]["user_version"], 3)
-        self.assertNotIn("provider_out_trade_no", [row["name"] for row in self.query("PRAGMA table_info(payment_intents)")])
+        self.assertEqual(original, dump())
+        for path in self.root.glob("*.db"):
+            self.assertEqual(self.query("PRAGMA user_version", path=path)[0]["user_version"], version)
 
 
 if __name__ == "__main__":

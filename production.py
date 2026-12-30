@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 import merchant
 import migration
+import payment_ownership
 import tickets
 from providers.logistics import logistics_provider
 from providers.payment import PROVIDERS, enabled_providers, weak
@@ -157,11 +158,13 @@ def preflight(mode):
                     db.execute("SELECT payment_exception_flag FROM orders LIMIT 0")
                     db.execute("SELECT payment_txn_id FROM refund_transactions LIMIT 0")
                     db.execute("SELECT provider_channel,provider_out_trade_no FROM payment_intents LIMIT 0")
-                    if not any(row[1] == "idx_pi_provider_out_trade_no" and row[2] and row[4]
-                               for row in db.execute("PRAGMA index_list(payment_intents)")):
-                        raise ValueError("payment index")
+                    payment_ownership.intent_index(db)
+                    if role == "main":
+                        payment_ownership.reconcile(db, payment_ownership.branches(paths))
                 if role != "main":
                     db.execute("SELECT messages_json FROM tickets LIMIT 0")
+        except payment_ownership.Conflict as exc:
+            errors.extend([role.split("-")[0] + "_db_invalid", str(exc)])
         except (OSError, ValueError, sqlite3.Error):
             errors.append(role.split("-")[0] + "_db_invalid")
     return errors

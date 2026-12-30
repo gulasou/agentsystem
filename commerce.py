@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, BeforeValidator
 
 import merchant
 import migration
+import payment_ownership
 from customer import ADDRESS_FIELDS, Page, User, fail, optional_customer, owned_address
 from migration import now
 from providers.logistics import fallback, logistics_provider
@@ -354,9 +356,28 @@ def expire(db, user, number=None):
     return bool(rows)
 
 
+def payment_conflict():
+    logging.warning("PAYMENT_CALLBACK_CONFLICT: payment ownership or identifier mismatch")
+    fail(409, "PAYMENT_CALLBACK_CONFLICT", "支付回调与已有交易冲突")
+
+
 @contextmanager
-def locked_order(number, user=None):
-    with merchant.database() as db:
+def payment_database(store=None):
+    store = store or merchant.current.get()
+    try:
+        with merchant.database(store.db_path) as db:
+            if store.id:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='payment_ownership'").fetchone():
+                    payment_conflict()
+                db.execute("ATTACH DATABASE ? AS accounts_db", (str(merchant.account_path()),))
+            yield db
+    except payment_ownership.Conflict:
+        payment_conflict()
+
+
+@contextmanager
+def locked_order(number, user=None, payment=False):
+    with payment_database() if payment else merchant.database() as db:
         db.execute("BEGIN IMMEDIATE")
         if user:
             check_order(db, number, user)
@@ -525,7 +546,8 @@ def tracks(result, address=None):
                       WHERE order_no=? ORDER BY occurred_at DESC,id DESC""", (result["order_no"],))]
     try:
         phone = (address or result.get("address_snapshot") or {}).get("recipient_phone") or ""
-        return logistics_provider().query_tracks(result["logistics_company"], result["logistics_no"], events, phone[-4:])
+        return logistics_provider().query_tracks(result["logistics_company"], result["logistics_no"], events,
+                                                 phone, store_key(), result["order_no"])
     except Exception:
         return fallback(events)
 

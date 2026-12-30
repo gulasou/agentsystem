@@ -117,8 +117,8 @@ def merchant_sales(store_id: str, status: str | None = None, type: Kind | None =
 
 
 @contextmanager
-def locked_sale(number, user=None):
-    with merchant.database() as db:
+def locked_sale(number, user=None, payment=False):
+    with commerce.payment_database() if payment else merchant.database() as db:
         db.execute("BEGIN IMMEDIATE")
         sale = db.execute("SELECT * FROM after_sales WHERE after_sale_no=?", (number,)).fetchone()
         if not sale:
@@ -207,7 +207,7 @@ def settle_refund(db, result):
 
 
 def decide(number, body, receiving):
-    with locked_sale(number) as (db, sale, order):
+    with locked_sale(number, payment=True) as (db, sale, order):
         require_sale(sale, "RETURN_IN_TRANSIT" if receiving else "REQUESTED")
         if body.simulate_refund_fail:
             payments.require_sandbox()
@@ -243,7 +243,7 @@ def confirm_return(store_id: str, after_sale_no: str, body: Decision):
 
 @admin.post(MERCHANT_SALE + "/retry-refund")
 def retry(store_id: str, after_sale_no: str, body: payments.RefundOptions = payments.RefundOptions()):
-    with locked_sale(after_sale_no) as (db, sale, order):
+    with locked_sale(after_sale_no, payment=True) as (db, sale, order):
         require_sale(sale, "REFUND_FAILED")
         refund(db, sale, order, body.simulate_refund_fail)
         return detail(db, after_sale_no)
