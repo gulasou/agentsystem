@@ -125,25 +125,25 @@ def migrate(paths):
     changes = {}
     for role, path in paths.items():
         before = inspect_db(path, True)
-        check(before["schema_version"] <= 3)
+        check(before["schema_version"] <= migration.SCHEMA_VERSION)
         with production.connect(path, "rw") as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
-            check(db.execute("PRAGMA user_version").fetchone()[0] <= 3)
+            check(db.execute("PRAGMA user_version").fetchone()[0] <= migration.SCHEMA_VERSION)
             if role != "tickets":
                 if "payment_transactions" in before["row_counts"]:
-                    migration.phase3_schema(db)
+                    migration.upgrade_store(db)
                 else:
                     db.row_factory = sqlite3.Row
                     migration.store_schema(db, "" if role == "main" else role.removeprefix("store-"))
                     db.row_factory = None
             else:
                 db.execute("SELECT messages_json FROM tickets LIMIT 0")
-                db.execute("PRAGMA user_version=3")
+                db.execute(f"PRAGMA user_version={migration.SCHEMA_VERSION}")
             production.integrity(db)
             for name, count in before["row_counts"].items():
                 check(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == count)
         after = inspect_db(path, True)
-        check(after["schema_version"] == 3)
-        changes[role] = dict(before=before["schema_version"], after=3, row_counts=after["row_counts"])
+        check(after["schema_version"] == migration.SCHEMA_VERSION)
+        changes[role] = dict(before=before["schema_version"], after=migration.SCHEMA_VERSION, row_counts=after["row_counts"])
     return changes

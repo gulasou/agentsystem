@@ -129,7 +129,7 @@ class PhaseThree(PaymentFixture):
     def test_sec_01(self):
         health = self.api("/healthz")
         self.assertEqual(datetime.fromisoformat(health.pop("timestamp")).utcoffset().total_seconds(), 0)
-        self.assertEqual(health, dict(status="ok", service="songyu-mall", schema_version=3))
+        self.assertEqual(health, dict(status="ok", service="songyu-mall", schema_version=4))
         self.assertEqual(self.api("/readyz"), dict(status="ready", checks=dict(main_db="ok", tickets_db="ok", config="ok", provider="ok")))
         for key, value in (("RAG_MERCHANT_DB", str(self.root / "absent.db")), ("RAG_TICKETS_DB", str(self.root)),
                            ("RAG_PAYMENT_WEBHOOK_SECRET", ""), ("RAG_MAINTENANCE_MODE", "1"), ("RAG_PAYMENT_PROVIDER", "unknown")):
@@ -210,11 +210,15 @@ class PhaseThree(PaymentFixture):
         self.assertIn("Request failed " + masked, output)
 
     def configure_production(self):
+        from Crypto.PublicKey import RSA
         private = self.root / "credential"
-        private.write_bytes(secrets.token_bytes(64))
+        public = self.root / "platform"
+        private.write_bytes(RSA.generate(2048).export_key(pkcs=8))
+        public.write_bytes(RSA.generate(2048).public_key().export_key())
         os.environ.update(RAG_PAYMENT_PROVIDER="wechat_pay", RAG_PAYMENT_SANDBOX_ENABLED="0", WECHAT_MCH_ID=uuid4().hex,
                           WECHAT_APP_ID=uuid4().hex, WECHAT_API_V3_KEY=secrets.token_hex(16), WECHAT_PRIVATE_KEY_PATH=str(private),
-                          WECHAT_CERT_SERIAL_NO=uuid4().hex)
+                          WECHAT_CERT_SERIAL_NO=uuid4().hex, WECHAT_PLATFORM_CERT_SERIAL_NO=uuid4().hex,
+                          WECHAT_PLATFORM_PUBLIC_KEY_PATH=str(public), WECHAT_NOTIFY_URL="https://notify.test/wechat")
 
     def test_production_origins(self):
         self.configure_production()
@@ -335,7 +339,7 @@ class PhaseThree(PaymentFixture):
         for name, field in (("wechat_pay", "WECHAT_MCH_ID"), ("alipay", "ALIPAY_APP_ID")):
             with patch.dict(os.environ, {"RAG_PAYMENT_PROVIDER": name, field: ""}):
                 self.assertIn(field, payment_provider().validate_config("production"))
-                self.intent(number, expected=501, code="PROVIDER_NOT_IMPLEMENTED")
+                self.intent(number, expected=503, code="PROVIDER_CONFIG_INVALID")
                 self.api("/readyz", expected=503)
         with patch.dict(os.environ, RAG_PAYMENT_PROVIDER="invalid"):
             self.intent(number, expected=503, code="PROVIDER_CONFIG_INVALID")
@@ -404,13 +408,13 @@ class PhaseThree(PaymentFixture):
             result = {}
             for path in self.root.glob("*.db"):
                 with closing(sqlite3.connect(path)) as db:
-                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
                     result[path.name] = list(db.iterdump())
             return result
         baseline = rows()
         self.cli("db_migrate", "--apply", "--backup-manifest", first["manifest"])
         self.assertEqual(rows(), baseline)
-        self.assertEqual(self.query("SELECT value FROM store_meta WHERE key='schema_version'"), [{"value": "3"}])
+        self.assertEqual(self.query("SELECT value FROM store_meta WHERE key='schema_version'"), [{"value": "4"}])
 
     def test_ops_03(self):
         manifest = self.backup()

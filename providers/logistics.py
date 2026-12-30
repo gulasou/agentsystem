@@ -1,9 +1,19 @@
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
 import os
 import re
+from threading import Lock
+from time import monotonic
+from types import MappingProxyType
+from urllib.parse import urlencode
 
 from customer import fail
+from providers.gateway import compact, request, setting, validate_fields
 
 
 class LogisticsProvider(ABC):
@@ -17,7 +27,7 @@ class LogisticsProvider(ABC):
             fail(422, "INVALID_LOGISTICS_INFO", "承运商需 2–40 字，运单号需 6–40 位字母、数字或连字符")
 
     @abstractmethod
-    def query_tracks(self, company, tracking_no, local_events): ...
+    def query_tracks(self, company, tracking_no, local_events, phone=""): ...
 
     def verify_webhook(self, headers, raw_body):
         fail(501, "PROVIDER_NOT_IMPLEMENTED", "物流回调尚未接入")
@@ -26,7 +36,7 @@ class LogisticsProvider(ABC):
 class ManualLogisticsProvider(LogisticsProvider):
     provider_name = "MANUAL"
 
-    def query_tracks(self, company, tracking_no, local_events):
+    def query_tracks(self, company, tracking_no, local_events, phone=""):
         return dict(events=local_events, track_source="LOCAL", degraded=False)
 
 
@@ -43,7 +53,7 @@ class ThirdPartyLogisticsProvider(LogisticsProvider):
     def fetch_tracks(self, company, tracking_no):
         raise NotImplementedError
 
-    def query_tracks(self, company, tracking_no, local_events):
+    def query_tracks(self, company, tracking_no, local_events, phone=""):
         future = pool.submit(self.fetch_tracks, company, tracking_no)
         try:
             events = future.result(timeout=self.timeout)
@@ -55,8 +65,119 @@ class ThirdPartyLogisticsProvider(LogisticsProvider):
             return fallback(local_events)
 
 
-class Kuaidi100LogisticsProvider(ThirdPartyLogisticsProvider):
+CARRIERS = {
+    "shunfeng": "顺丰 顺丰速运", "zhongtong": "中通 中通快递", "yuantong": "圆通 圆通速递", "shentong": "申通 申通快递",
+    "yunda": "韵达 韵达快递", "jtexpress": "极兔 极兔速递", "jd": "京东 京东物流", "ems": "邮政ems",
+    "youzhengguonei": "邮政 中国邮政 邮政快递包裹", "debangkuaidi": "德邦 德邦快递", "cainiaozhisong": "菜鸟 菜鸟速递",
+}
+CODES = {alias: code for code, names in CARRIERS.items() for alias in [code, *names.split()]}
+STATES = {"0": "在途", "1": "揽收", "2": "疑难", "3": "签收", "4": "退签", "5": "派件", "6": "退回", "7": "转投"}
+
+
+def merged(remote, local):
+    events = {}
+    for event in local + remote:
+        stamp = datetime.fromisoformat(event.get("time") or event["occurred_at"])
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone(timedelta(hours=8)))
+        events[stamp, event["description"].strip()] = event
+    return [events[key] for key in sorted(events, reverse=True)]
+
+
+class Kuaidi100Provider(LogisticsProvider):
     provider_name = "KUAIDI100"
+
+    def __init__(self):
+        self.lock = Lock()
+        self.reset()
+
+    def reset(self, clock=monotonic):
+        with self.lock:
+            self.clock = clock
+            self.cache = OrderedDict()
+            self.pending = {}
+            self.counts = dict(hits=0, misses=0, fallbacks=0)
+
+    @property
+    def stats(self):
+        with self.lock:
+            return MappingProxyType(self.counts.copy())
+
+    def validate_config(self, env_mode):
+        errors = validate_fields(("KUAIDI100_CUSTOMER", "KUAIDI100_KEY", "KUAIDI100_API_URL"), env_mode)
+        try:
+            if not 0 < float(os.getenv("KUAIDI100_TIMEOUT_SECONDS", "3")) <= 10:
+                errors.append("KUAIDI100_TIMEOUT_SECONDS")
+        except ValueError:
+            errors.append("KUAIDI100_TIMEOUT_SECONDS")
+        return errors
+
+    def fetch_tracks(self, code, number, phone, timeout):
+        fields = dict(com=code, num=number)
+        if code == "shunfeng" and re.fullmatch(r"[0-9]{4,}", phone):
+            fields["phone"] = phone[-4:]
+        param, customer = compact(fields), setting("KUAIDI100_CUSTOMER")
+        signature = hashlib.md5((param + setting("KUAIDI100_KEY") + customer).encode()).hexdigest().upper()
+        body = urlencode(dict(customer=customer, param=param, sign=signature)).encode()
+        raw, _ = request(setting("KUAIDI100_API_URL"), body, timeout=timeout)
+        reply = json.loads(raw)
+        if reply.get("status") != "200" or str(reply.get("returnCode", "200")) != "200" or not isinstance(reply["data"], list):
+            raise ValueError("tracking")
+        events = []
+        for item in reply["data"]:
+            if not isinstance(item["context"], str) or not item["context"].strip():
+                raise ValueError("tracking")
+            datetime.fromisoformat(item["ftime"])
+            state = str(item.get("status") or reply.get("state", "0"))
+            events.append(dict(time=item["ftime"], description=item["context"], status=STATES.get(state, state), source="KUAIDI100"))
+        return events
+
+    def cached(self, key, phone):
+        timeout = float(os.getenv("KUAIDI100_TIMEOUT_SECONDS", "3"))
+        limit = max(1, int(os.getenv("KUAIDI100_CACHE_MAX_ITEMS", "1024")))
+        ttl = float(os.getenv("KUAIDI100_CACHE_TTL_SECONDS", "300"))
+        cooldown = float(os.getenv("KUAIDI100_ERROR_COOLDOWN_SECONDS", "30"))
+        with self.lock:
+            if key in self.cache and self.cache[key][0] > self.clock():
+                self.cache.move_to_end(key)
+                self.counts["hits"] += 1
+                return self.cache[key][1]
+            future = self.pending.get(key)
+            if not future:
+                self.counts["misses"] += 1
+                future = self.pending[key] = pool.submit(self.fetch_tracks, *key, phone, timeout)
+        try:
+            events = future.result(timeout=timeout)
+        except Exception:
+            future.cancel()
+            events = None
+        with self.lock:
+            if self.pending.get(key) is future:
+                del self.pending[key]
+                self.cache[key] = self.clock() + (ttl if events is not None else cooldown), events
+                self.cache.move_to_end(key)
+                while len(self.cache) > limit:
+                    self.cache.popitem(last=False)
+        return events
+
+    def query_tracks(self, company, tracking_no, local_events, phone=""):
+        try:
+            code = CODES.get((company or "").strip().lower())
+            if not code:
+                logging.info("Tracking unavailable: unsupported carrier")
+            elif tracking_no and not self.validate_config(os.getenv("RAG_ENV", "development")):
+                events = self.cached((code, tracking_no), phone)
+                if events is not None:
+                    return dict(events=merged(events, local_events), track_source="THIRD_PARTY", degraded=False)
+        except Exception:
+            logging.warning("Tracking unavailable: invalid response or configuration")
+        with self.lock:
+            self.counts["fallbacks"] += 1
+        return fallback(local_events)
+
+
+Kuaidi100LogisticsProvider = Kuaidi100Provider
+kuaidi100 = Kuaidi100Provider()
 
 
 class CainiaoLogisticsProvider(ThirdPartyLogisticsProvider):
@@ -65,7 +186,9 @@ class CainiaoLogisticsProvider(ThirdPartyLogisticsProvider):
 
 def logistics_provider():
     name = os.getenv("RAG_LOGISTICS_PROVIDER", "manual")
-    provider = {"manual": ManualLogisticsProvider, "kuaidi100": Kuaidi100LogisticsProvider,
+    if name == "kuaidi100":
+        return kuaidi100
+    provider = {"manual": ManualLogisticsProvider,
                 "cainiao": CainiaoLogisticsProvider}.get(name)
     if not provider:
         fail(503, "PROVIDER_CONFIG_INVALID", "物流渠道配置无效")

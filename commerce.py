@@ -516,15 +516,16 @@ def logistics(store_id: str, order_no: str, user: User):
     with locked_order(order_no, user) as (db, row):
         result = {k: row[k] for k in ("order_no", "status", "logistics_company", "logistics_no",
                                       "logistics_status", "shipped_at", "auto_confirm_deadline_at")}
-    return result | tracks(result)
+    return result | tracks(result, json.loads(row["address_snapshot_json"]))
 
 
-def tracks(result):
+def tracks(result, address=None):
     with merchant.database() as db:
         events = [dict(row) for row in db.execute("""SELECT * FROM order_shipment_events
                       WHERE order_no=? ORDER BY occurred_at DESC,id DESC""", (result["order_no"],))]
     try:
-        return logistics_provider().query_tracks(result["logistics_company"], result["logistics_no"], events)
+        phone = (address or result.get("address_snapshot") or {}).get("recipient_phone") or ""
+        return logistics_provider().query_tracks(result["logistics_company"], result["logistics_no"], events, phone[-4:])
     except Exception:
         return fallback(events)
 

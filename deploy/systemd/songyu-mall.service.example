@@ -1,0 +1,22 @@
+[Unit]
+Description=Songyu Mall API
+After=network-online.target
+
+[Service]
+User=songyu
+Group=songyu
+WorkingDirectory=/opt/songyu-mall
+EnvironmentFile=/etc/songyu-mall/production.env
+ExecStartPre=/opt/songyu-mall/.venv/bin/python -B scripts/preflight_check.py --env production
+ExecStart=/opt/songyu-mall/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8075 --proxy-headers --forwarded-allow-ips 127.0.0.1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/songyu-mall /var/backups/songyu-mall
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -12,7 +12,8 @@ import merchant
 import migration
 import tickets
 from providers.logistics import logistics_provider
-from providers.payment import payment_provider, weak
+from providers.payment import PROVIDERS, enabled_providers, weak
+from providers.gateway import placeholder
 
 
 PROBES = ("/healthz", "/readyz")
@@ -24,8 +25,8 @@ DB_PATH = re.compile(r"(?i)(?:[a-z]:[\\/]|/)[^\r\n'\"]*?\.(?:db|sqlite3?)(?=\b)"
 def redact(text):
     text = QUERY.sub(r"\1[REDACTED]", HEADER.sub(r"\1[REDACTED]", text))
     for key, value in os.environ.items():
-        if (value and key.startswith(("RAG_", "WECHAT_", "ALIPAY_"))
-                and key.endswith(("SECRET", "TOKEN", "KEY", "PASSWORD", "_PATH", "_DB"))):
+        if (value and key.startswith(("RAG_", "WECHAT_", "ALIPAY_", "KUAIDI100_"))
+                and key.endswith(("SECRET", "TOKEN", "KEY", "PASSWORD", "_PATH", "_DB", "CUSTOMER"))):
             text = text.replace(value, "[REDACTED]")
     return DB_PATH.sub("[REDACTED]", text)
 
@@ -76,15 +77,15 @@ def config_errors(mode):
     if mode not in ("development", "staging", "production"):
         errors.append("RAG_ENV")
     key = os.getenv("RAG_PAYMENT_WEBHOOK_SECRET", "")
-    if not key.strip() or (mode == "production" and weak(key)):
+    if not key.strip() or (mode == "production" and (weak(key) or placeholder(key))):
         errors.append("RAG_PAYMENT_WEBHOOK_SECRET")
     if mode == "production":
         if os.getenv("RAG_PAYMENT_SANDBOX_ENABLED", "0") != "0":
             errors.append("RAG_PAYMENT_SANDBOX_ENABLED")
         allowed = os.getenv("RAG_ALLOWED_ORIGINS", "")
-        if allowed and not all(valid_origin(value, True) for value in allowed.split(",")):
+        if allowed and (placeholder(allowed) or not all(valid_origin(value, True) for value in allowed.split(","))):
             errors.append("RAG_ALLOWED_ORIGINS")
-        if os.getenv("RAG_AGENT_TOKEN") and weak(os.environ["RAG_AGENT_TOKEN"]):
+        if os.getenv("RAG_AGENT_TOKEN") and (weak(os.environ["RAG_AGENT_TOKEN"]) or placeholder(os.environ["RAG_AGENT_TOKEN"])):
             errors.append("RAG_AGENT_TOKEN")
     for name, default in (("RAG_INDEX_CACHE_MAX_STORES", "64"), ("RAG_PAYMENT_SIGN_WINDOW_SECONDS", "300")):
         try:
@@ -97,11 +98,15 @@ def config_errors(mode):
 
 def provider_errors(mode):
     errors = []
-    for name, factory in (("RAG_PAYMENT_PROVIDER", payment_provider), ("RAG_LOGISTICS_PROVIDER", logistics_provider)):
-        try:
-            errors.extend(factory().validate_config(mode))
-        except (HTTPException, ValueError, OSError):
-            errors.append(name)
+    for name in enabled_providers():
+        if name not in PROVIDERS or (mode == "production" and name == "sandbox"):
+            errors.append("RAG_PAYMENT_ENABLED_PROVIDERS" if os.getenv("RAG_PAYMENT_ENABLED_PROVIDERS") else "RAG_PAYMENT_PROVIDER")
+        else:
+            errors.extend(PROVIDERS[name]().validate_config(mode))
+    try:
+        errors.extend(logistics_provider().validate_config(mode))
+    except (HTTPException, ValueError, OSError):
+        errors.append("RAG_LOGISTICS_PROVIDER")
     return errors
 
 
@@ -138,10 +143,10 @@ def preflight(mode):
             with connect(path, "rw") as db:
                 db.execute("BEGIN IMMEDIATE")
                 integrity(db)
-                if db.execute("PRAGMA user_version").fetchone()[0] != 3:
+                if db.execute("PRAGMA user_version").fetchone()[0] != migration.SCHEMA_VERSION:
                     raise ValueError("schema")
                 if role != "tickets":
-                    if db.execute("SELECT value FROM store_meta WHERE key='schema_version'").fetchone() != ("3",):
+                    if db.execute("SELECT value FROM store_meta WHERE key='schema_version'").fetchone() != (str(migration.SCHEMA_VERSION),):
                         raise ValueError("schema")
                     indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                     if any(definition.split()[0] not in indexes for definition in migration.INDEXES):
@@ -151,6 +156,10 @@ def preflight(mode):
                         raise ValueError("index_version")
                     db.execute("SELECT payment_exception_flag FROM orders LIMIT 0")
                     db.execute("SELECT payment_txn_id FROM refund_transactions LIMIT 0")
+                    db.execute("SELECT provider_channel,provider_out_trade_no FROM payment_intents LIMIT 0")
+                    if not any(row[1] == "idx_pi_provider_out_trade_no" and row[2] and row[4]
+                               for row in db.execute("PRAGMA index_list(payment_intents)")):
+                        raise ValueError("payment index")
                 if role != "main":
                     db.execute("SELECT messages_json FROM tickets LIMIT 0")
         except (OSError, ValueError, sqlite3.Error):
@@ -186,7 +195,10 @@ async def secure_response(request, call_next):
     origin = request.headers.get("origin")
     allowed = origin in origins()
     preflight_request = request.method == "OPTIONS" and "access-control-request-method" in request.headers
-    if path not in PROBES and os.getenv("RAG_MAINTENANCE_MODE") == "1":
+    if os.getenv("RAG_ENV") == "production" and (path.rstrip("/") == "/api/v1/payments/sandbox/webhook"
+            or re.fullmatch(r"/api/v1/sandbox/payments/[^/]+/simulate/?", path)):
+        response = JSONResponse({"error": {"code": "PAYMENT_SANDBOX_DISABLED", "message": "沙箱支付未启用", "details": {}}}, 403)
+    elif path not in PROBES and os.getenv("RAG_MAINTENANCE_MODE") == "1":
         response = unavailable()
     elif preflight_request:
         response = JSONResponse({}, status_code=200 if allowed else 403)

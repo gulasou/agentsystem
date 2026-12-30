@@ -137,7 +137,7 @@ def customer_sale(store_id: str, after_sale_no: str, user: User):
 
 def require_sale(sale, *states):
     if sale["status"] not in states:
-        if sale["status"] == "REFUNDED":
+        if sale["status"] in ("REFUNDING", "REFUNDED"):
             fail(409, "REFUND_ALREADY_PROCESSED", "已完成退款，请勿重复操作")
         fail(409, "INVALID_STATUS_TRANSITION", "售后单当前状态无法执行此操作")
 
@@ -185,9 +185,14 @@ def refund(db, sale, order, failed):
         fail(409, "REFUND_AMOUNT_EXCEEDED", "未找到可退的原支付流水")
     attempt = payments.prepare_refund(db, order, payment["txn_id"], sale["refund_cents"], number)
     transition(db, number, "REFUNDING", "MERCHANT", store_key())
-    result = payments.finish_refund(db, attempt, failed)
-    if result["status"] == "PENDING":
-        return
+    payments.finish_refund(db, attempt, failed)
+
+
+def settle_refund(db, result):
+    number, order_no = result["after_sale_no"], result["order_no"]
+    sale = db.execute("SELECT * FROM after_sales WHERE after_sale_no=?", (number,)).fetchone()
+    order = db.execute("SELECT * FROM orders WHERE order_no=?", (order_no,)).fetchone()
+    require_sale(sale, "REFUNDING")
     if result["status"] == "FAILED":
         transition(db, number, "REFUND_FAILED", "SYSTEM", "system", result["failure_reason"])
         return

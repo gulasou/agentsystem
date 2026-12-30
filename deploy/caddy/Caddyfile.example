@@ -1,0 +1,27 @@
+http://{$MALL_DOMAIN:api.example.invalid} {
+    redir https://{host}{uri} 308
+}
+
+{$MALL_DOMAIN:api.example.invalid} {
+    tls {
+        protocols tls1.2 tls1.3
+    }
+    request_body {
+        max_size 10MB
+    }
+    @private path_regexp private `(?i)(/\.|\.(env|db|sqlite3?)([-./]|$))`
+    respond @private 403
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy no-referrer
+        -Server
+    }
+    reverse_proxy 127.0.0.1:8075 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

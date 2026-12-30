@@ -218,7 +218,7 @@ app.include_router(after_sales.router)
 
 @app.get("/healthz")
 async def healthz():
-    return dict(status="ok", service="songyu-mall", schema_version=3, timestamp=migration.now())
+    return dict(status="ok", service="songyu-mall", schema_version=migration.SCHEMA_VERSION, timestamp=migration.now())
 
 
 app.get("/readyz")(production.readiness)

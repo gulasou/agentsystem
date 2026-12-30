@@ -179,7 +179,7 @@ def store_schema(db, store_id):
         device = order.get("legacy_device_hash") or order.get("customer", "")
         if re.fullmatch("[0-9a-f]{64}", device):
             import_order(db, store_id or "default", row["code"], order, device)
-    phase3_schema(db)
+    upgrade_store(db)
 
 
 INDEXES = (
@@ -199,7 +199,10 @@ INDEXES = (
 )
 
 
-def phase3_schema(db):
+SCHEMA_VERSION = 4
+
+
+def upgrade_store(db):
     db.execute("CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
     db.execute("INSERT OR IGNORE INTO store_meta VALUES('index_version','1',?)", (now(),))
     for definition in INDEXES:
@@ -209,9 +212,16 @@ def phase3_schema(db):
             db.execute(f"""CREATE TRIGGER IF NOT EXISTS bump_{table}_{operation} AFTER {operation} ON {table}
                            BEGIN UPDATE store_meta SET value=value+1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
                            WHERE key='index_version'; END""")
-    db.execute("""INSERT INTO store_meta VALUES('schema_version','3',?) ON CONFLICT(key) DO UPDATE
-                  SET value='3',updated_at=excluded.updated_at WHERE value<>'3'""", (now(),))
-    db.execute("PRAGMA user_version=3")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(payment_intents)")}
+    for name in ("provider_channel", "provider_out_trade_no"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE payment_intents ADD COLUMN {name} TEXT")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_provider_out_trade_no
+                  ON payment_intents(provider_out_trade_no) WHERE provider_out_trade_no IS NOT NULL""")
+    db.execute("""INSERT INTO store_meta VALUES('schema_version',?,?) ON CONFLICT(key) DO UPDATE
+                  SET value=excluded.value,updated_at=excluded.updated_at WHERE value<>excluded.value""",
+               (str(SCHEMA_VERSION), now()))
+    db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 def cents(item):
