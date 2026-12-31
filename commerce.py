@@ -17,7 +17,7 @@ import migration
 import payment_ownership
 from customer import ADDRESS_FIELDS, Page, User, fail, optional_customer, owned_address
 from migration import now
-from providers.logistics import fallback, logistics_provider
+from providers.logistics import fallback, logistics_provider, mask_tracking_text
 
 router = APIRouter()
 STORE = "/api/v1/stores/{store_id}"
@@ -546,8 +546,13 @@ def tracks(result, address=None):
                       WHERE order_no=? ORDER BY occurred_at DESC,id DESC""", (result["order_no"],))]
     try:
         phone = (address or result.get("address_snapshot") or {}).get("recipient_phone") or ""
-        return logistics_provider().query_tracks(result["logistics_company"], result["logistics_no"], events,
-                                                 phone, store_key(), result["order_no"])
+        tracking_no = result["logistics_no"]
+        tracking = logistics_provider().query_tracks(result["logistics_company"], tracking_no, events,
+                                                     phone, store_key(), result["order_no"])
+        for i, event in enumerate(tracking["events"]):
+            if event.get("source") == "KUAIDI100":
+                tracking["events"][i] = dict(event, description=mask_tracking_text(event["description"], tracking_no))
+        return tracking
     except Exception:
         return fallback(events)
 

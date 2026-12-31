@@ -94,7 +94,8 @@ class MockGateway(BaseHTTPRequestHandler):
             return b"{"
         row = dict(ftime="2099-01-01 12:00:00", context="已抵达分拨中心")
         if case.fault == "recipient":
-            time.sleep(.1)
+            if case.track_barrier:
+                case.track_barrier.wait(timeout=2)
             if json.loads(fields["param"])["phone"] != ADDRESS["recipient_phone"][-4:]:
                 return b'{"returnCode":"500"}'
             row["context"] = "A专属 13812345678 / 138 1234 5678 / 138-1234-5678 单号9138123456780"
@@ -167,6 +168,7 @@ class PhaseFour(PaymentFixture):
         super().setUp()
         self.server.case = self
         self.errors, self.calls, self.business, self.track_requests, self.refunds = [], [], [], [], {}
+        self.track_barrier = None
         self.fault, self.pending, self.trade, self.ali_state = None, False, uuid4().hex, "TRADE_SUCCESS"
         for name, key in (("merchant", self.merchant_key), ("ali", self.ali_key), ("wx", self.wx_key)):
             (self.root / name).write_bytes(key.export_key(pkcs=8))
@@ -564,10 +566,10 @@ class PhaseFour(PaymentFixture):
                     for host in re.findall(r"https?://([\w.-]+)", text):
                         self.assertTrue(host in ("127.0.0.1", "api.example.invalid") or host.startswith("REPLACE_WITH_"), path.name)
 
-    def shipment(self, company="顺丰速运"):
+    def shipment(self, company="顺丰速运", tracking_no=TRACK["logistics_no"]):
         number = self.place()
         self.simulate(self.create("SANDBOX", number)["intent_id"])
-        self.ship(number, dict(TRACK, logistics_company=company))
+        self.ship(number, dict(TRACK, logistics_company=company, logistics_no=tracking_no))
         return number
 
     def tracks(self, number):
@@ -620,6 +622,7 @@ class PhaseFour(PaymentFixture):
                 self.cache.reset()
                 self.track_requests.clear()
                 if mode == "concurrent":
+                    self.track_barrier = threading.Barrier(2)
                     with ThreadPoolExecutor(2) as pool:
                         a, b = pool.map(fetch, (0, 1))
                 elif mode == "hot":
@@ -630,6 +633,7 @@ class PhaseFour(PaymentFixture):
                 self.assertTrue(b["degraded"])
                 self.assertNotIn("A专属", str(b["events"]))
                 self.assertEqual(fetch(1), b)
+                self.assertNotIn("A专属", str(self.api(f"{ORDERS}/{second}", token=self.b)["events"]))
                 self.assertCountEqual([r["phone"] for r in self.track_requests], ["0001", "0002"])
 
     def test_AC_P4_LOG_02_mask(self):
@@ -639,6 +643,46 @@ class PhaseFour(PaymentFixture):
         self.assertEqual(order["address_snapshot"]["recipient_phone"], ADDRESS["recipient_phone"])
         for events in (logistics["events"], order["events"], next(iter(self.cache.cache.values()))[1]):
             self.assertEqual(events[0]["description"], "A专属 138****5678 / 138****5678 / 138****5678 单号9138123456780")
+
+    def test_AC_P4_LOG_02_phone_and_waybill(self):
+        number = self.shipment(tracking_no="SF-13976543210")
+        cases = [("派件员 " + phone, "派件员 138****5678") for phone in (
+            "13812345678", "138 12 34 5678", "138-12-34-5678", "138-123-45678", "1381 234 5678",
+            "138 1234 56 78", "1 3 8 1 2 3 4 5 6 7 8", "138.12.34.5678", "138‑12—34－5678")]
+        cases += [
+            ("运单 SF-13976543210", "运单 SF-13976543210"),
+            ("派件员A 138 12 34 5678，电话+8613812345678", "派件员A 138****5678，电话+86138****5678"),
+            ("派件员 +86 138 12 34 5678，备用 +86 138-12-34-5678", "派件员 +86 138****5678，备用 +86 138****5678"),
+            ("运单SF13976543210、YT-13812345678、JD 13812345678，电话13976543210、138.12.34.5678，单号91381234567801234",
+             "运单SF13976543210、YT-13812345678、JD 13812345678，电话139****3210、138****5678，单号91381234567801234"),
+        ]
+        numeric = self.shipment(tracking_no="139-7654-3210")
+        for field in ("context", "description"):
+            for raw, expected in cases:
+                self.check_track_text(number, field, raw, expected)
+            self.check_track_text(numeric, field, "运单号：139-7654-3210，单号13976543210，派件员电话13976543210，单号13812345678",
+                                  "运单号：139-7654-3210，单号13976543210，派件员电话139****3210，单号138****5678")
+
+    def check_track_text(self, number, field, raw, expected):
+        with self.subTest(field=field, raw=raw):
+            self.cache.reset()
+            row = {"ftime": "2099-01-02 03:04:05", field: raw}
+            reply = json.dumps(dict(status="200", data=[row])).encode()
+            with patch.object(MockGateway, "tracks", return_value=reply) as gateway:
+                logistics, order = self.tracks(number), self.order(number)
+                gateway.assert_called_once()
+            cached = next(iter(self.cache.cache.values()))[1]
+            for events in (cached, logistics["events"], order["events"]):
+                self.assertEqual(events[0]["description"], expected)
+
+    def test_AC_P4_LOG_02_response_mask(self):
+        number = self.shipment()
+        raw = "电话138-12-34-5678，运单YT-13812345678"
+        event = dict(time="2099-01-02 03:04:05", description=raw, source="KUAIDI100")
+        with patch.object(self.cache, "fetch_tracks", return_value=[event]):
+            for reply in (self.tracks(number), self.order(number)):
+                self.assertEqual(reply["events"][0]["description"], "电话138****5678，运单YT-13812345678")
+        self.assertEqual(event["description"], raw)
 
     def test_AC_P4_LOG_02_scope(self):
         number = TRACK["logistics_no"]

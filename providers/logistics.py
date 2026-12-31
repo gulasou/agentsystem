@@ -84,7 +84,26 @@ def merged(remote, local):
     return [events[key] for key in sorted(events, reverse=True)]
 
 
-MOBILE = re.compile(r"(?<!\d)(1[3-9][0-9])[\s-]*[0-9]{4}[\s-]*([0-9]{4})(?!\d)")
+SEPARATOR = r"[\s.．·\u2010-\u2015−﹘﹣－-]*"
+MOBILE = re.compile(
+    r"(?P<waybill>[A-Za-z](?: \d{11}|(?:-?\d){11})(?!\d))|"
+    r"(?P<label>(?:运单号?|单号|快递号|物流号)\s*(?:[：:#为]\s*)?)?"
+    r"(?:(?<!\d)|(?<=\+86))"
+    rf"(?P<phone>1{SEPARATOR}[3-9](?:{SEPARATOR}\d){{9}})(?!\d)"
+)
+
+
+def mask_tracking_text(text, tracking_no):
+    def mask(match):
+        if match["waybill"]:
+            return match[0]
+        digits = re.sub(r"\D", "", match["phone"])
+        # A numeric waybill can also appear as the courier's phone in the same event.
+        if match["label"] and digits == tracking_no.replace("-", ""):
+            return match[0]
+        return (match["label"] or "") + digits[:3] + "****" + digits[-4:]
+
+    return MOBILE.sub(mask, text)
 
 
 class Kuaidi100Provider(LogisticsProvider):
@@ -133,7 +152,7 @@ class Kuaidi100Provider(LogisticsProvider):
                 raise ValueError("tracking")
             datetime.fromisoformat(item["ftime"])
             state = str(item.get("status") or reply.get("state", "0"))
-            events.append(dict(time=item["ftime"], description=MOBILE.sub(r"\1****\2", text),
+            events.append(dict(time=item["ftime"], description=mask_tracking_text(text, number),
                                status=STATES.get(state, state), source="KUAIDI100"))
         return events
 
