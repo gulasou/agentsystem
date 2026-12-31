@@ -86,8 +86,8 @@ def merged(remote, local):
 
 SEPARATOR = r"[\s.．·\u2010-\u2015−﹘﹣－-]*"
 MOBILE = re.compile(
-    r"(?P<waybill>[A-Za-z](?: \d{11}|(?:-?\d){11})(?!\d))|"
-    r"(?P<label>(?:运单号?|单号|快递号|物流号)\s*(?:[：:#为]\s*)?)?"
+    r"(?P<waybill>(?<![A-Za-z])(?!(?:TEL|MOB|FAX|CALL|CELL|PH|SMS)-?\d)[A-Z]{2,4}-?\d{10,}(?!\d))|"
+    r"(?P<label>(?:运单编号|运单号?|快递单号?|物流单号|单号|快递号|物流号)[为是：:#\s【\[（(「『]*)?"
     r"(?:(?<!\d)|(?<=\+86))"
     rf"(?P<phone>1{SEPARATOR}[3-9](?:{SEPARATOR}\d){{9}})(?!\d)"
 )
@@ -99,7 +99,7 @@ def mask_tracking_text(text, tracking_no):
             return match[0]
         digits = re.sub(r"\D", "", match["phone"])
         # A numeric waybill can also appear as the courier's phone in the same event.
-        if match["label"] and digits == tracking_no.replace("-", ""):
+        if match["label"] and match["phone"] in (tracking_no, tracking_no.replace("-", "")):
             return match[0]
         return (match["label"] or "") + digits[:3] + "****" + digits[-4:]
 

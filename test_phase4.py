@@ -1,6 +1,7 @@
 """Offline AC-P4 checks. Run python -B test_phase4.py with local, disposable databases."""
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import asyncio
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -648,13 +649,17 @@ class PhaseFour(PaymentFixture):
         number = self.shipment(tracking_no="SF-13976543210")
         cases = [("派件员 " + phone, "派件员 138****5678") for phone in (
             "13812345678", "138 12 34 5678", "138-12-34-5678", "138-123-45678", "1381 234 5678",
-            "138 1234 56 78", "1 3 8 1 2 3 4 5 6 7 8", "138.12.34.5678", "138‑12—34－5678")]
+            "138 1234 56 78", "1 3 8 1 2 3 4 5 6 7 8", "138.12.34.5678", "138‑12—34－5678",
+            "138  12-34\t5678", "138\t12\t34\t5678")]
+        cases += [(label + "13812345678", label + "138****5678")
+                  for label in ("TEL-", "MOB", "FAX-", "CALL-", "Phone", "Tel", "PhoneSF")]
         cases += [
             ("运单 SF-13976543210", "运单 SF-13976543210"),
+            ("SF138-12-34-5678，电话+86-138-12-34-5678", "SF138****5678，电话+86-138****5678"),
             ("派件员A 138 12 34 5678，电话+8613812345678", "派件员A 138****5678，电话+86138****5678"),
             ("派件员 +86 138 12 34 5678，备用 +86 138-12-34-5678", "派件员 +86 138****5678，备用 +86 138****5678"),
             ("运单SF13976543210、YT-13812345678、JD 13812345678，电话13976543210、138.12.34.5678，单号91381234567801234",
-             "运单SF13976543210、YT-13812345678、JD 13812345678，电话139****3210、138****5678，单号91381234567801234"),
+             "运单SF13976543210、YT-13812345678、JD 138****5678，电话139****3210、138****5678，单号91381234567801234"),
         ]
         numeric = self.shipment(tracking_no="139-7654-3210")
         for field in ("context", "description"):
@@ -662,18 +667,45 @@ class PhaseFour(PaymentFixture):
                 self.check_track_text(number, field, raw, expected)
             self.check_track_text(numeric, field, "运单号：139-7654-3210，单号13976543210，派件员电话13976543210，单号13812345678",
                                   "运单号：139-7654-3210，单号13976543210，派件员电话139****3210，单号138****5678")
+            self.check_track_text(numeric, field, "物流单号是：[13976543210]，快递单（13976543210），运单号为，13976543210",
+                                  "物流单号是：[13976543210]，快递单（13976543210），运单号为，139****3210")
+
+    def test_AC_P4_LOG_02_courier_labels(self):
+        sf = self.shipment(tracking_no="SF-13976543210")
+        numeric = self.shipment(tracking_no="13976543210")
+        cases = [
+            (sf, "派件员A 13812345678", "派件员A 138****5678"),
+            (sf, "运单 SF-13976543210，派件员电话 Tel 13812345678", "运单 SF-13976543210，派件员电话 Tel 138****5678"),
+            (sf, "派件员A138-12-34-5678", "派件员A138****5678"),
+            (numeric, "运单号13976543210，派件员B 13976543210", "运单号13976543210，派件员B 139****3210"),
+            (numeric, "您的快递单号为【13976543210】，派件员13812345678", "您的快递单号为【13976543210】，派件员138****5678"),
+            (numeric, "运单编号：13976543210，联系13812345678", "运单编号：13976543210，联系138****5678"),
+        ]
+        for field in ("context", "description"):
+            for number, raw, expected in cases:
+                self.check_track_text(number, field, raw, expected)
 
     def check_track_text(self, number, field, raw, expected):
         with self.subTest(field=field, raw=raw):
             self.cache.reset()
+            tracking_no = self.query("SELECT logistics_no FROM orders WHERE order_no=?", (number,))[0]["logistics_no"]
+            key = ("default", number, "shunfeng", tracking_no, ADDRESS["recipient_phone"][-4:])
             row = {"ftime": "2099-01-02 03:04:05", field: raw}
             reply = json.dumps(dict(status="200", data=[row])).encode()
             with patch.object(MockGateway, "tracks", return_value=reply) as gateway:
-                logistics, order = self.tracks(number), self.order(number)
+                logistics = self.tracks(number)
+                cached = self.cache.cache[key][1]
+                before = deepcopy(cached)
+                order = self.order(number)
                 gateway.assert_called_once()
-            cached = next(iter(self.cache.cache.values()))[1]
-            for events in (cached, logistics["events"], order["events"]):
-                self.assertEqual(events[0]["description"], expected)
+            self.assertIs(self.cache.cache[key][1], cached)
+            self.assertEqual(cached, before)
+            self.assertEqual(order["address_snapshot"], ADDRESS)
+            for result in (logistics, order):
+                self.assertEqual(result["logistics_no"], tracking_no)
+                self.assertEqual((result["track_source"], result["degraded"]), ("THIRD_PARTY", False))
+            descriptions = [events[0]["description"] for events in (cached, logistics["events"], order["events"])]
+            self.assertEqual(descriptions, [expected] * 3)
 
     def test_AC_P4_LOG_02_response_mask(self):
         number = self.shipment()
