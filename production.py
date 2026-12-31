@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
@@ -73,6 +75,25 @@ def origins():
     return {value for value in values if valid_origin(value, production)}
 
 
+def in_repository(path):
+    return any((parent / '.git').exists() for parent in (path, *path.parents))
+
+
+def media_root():
+    path = Path(os.getenv('RAG_MEDIA_DIR') or merchant.account_path().parent / 'media').resolve()
+    if in_repository(path):
+        raise ValueError('RAG_MEDIA_DIR')
+    return path
+
+
+def media_limit():
+    return int(os.getenv('RAG_MEDIA_MAX_BYTES', '5242880'))
+
+
+def sync_limit():
+    return int(os.getenv('RAG_PAYMENT_SYNC_MAX_INTENTS', '5'))
+
+
 def config_errors(mode):
     errors = []
     if mode not in ("development", "staging", "production"):
@@ -91,6 +112,13 @@ def config_errors(mode):
     for name, default in (("RAG_INDEX_CACHE_MAX_STORES", "64"), ("RAG_PAYMENT_SIGN_WINDOW_SECONDS", "300")):
         try:
             if int(os.getenv(name, default)) < 1:
+                errors.append(name)
+        except ValueError:
+            errors.append(name)
+    for name, setting, low, high in [('RAG_MEDIA_MAX_BYTES', media_limit, 65536, 10485760),
+                                     ('RAG_PAYMENT_SYNC_MAX_INTENTS', sync_limit, 1, 10)]:
+        try:
+            if not low <= setting() <= high:
                 errors.append(name)
         except ValueError:
             errors.append(name)
@@ -135,6 +163,15 @@ def integrity(db):
 
 def preflight(mode):
     errors = config_errors(mode) + provider_errors(mode)
+    if mode == 'production':
+        try:
+            path = media_root()
+            if not os.getenv('RAG_MEDIA_DIR') or not path.is_dir() or not os.access(path, os.R_OK | os.W_OK):
+                raise ValueError('RAG_MEDIA_DIR')
+            with tempfile.TemporaryFile(dir=path):
+                pass
+        except (OSError, ValueError):
+            errors.append('RAG_MEDIA_DIR')
     try:
         paths = databases()
     except (OSError, ValueError, sqlite3.Error):
@@ -159,6 +196,7 @@ def preflight(mode):
                     db.execute("SELECT payment_txn_id FROM refund_transactions LIMIT 0")
                     db.execute("SELECT provider_channel,provider_out_trade_no FROM payment_intents LIMIT 0")
                     payment_ownership.intent_index(db)
+                    migration.check_catalog(db)
                     if role == "main":
                         payment_ownership.reconcile(db, payment_ownership.branches(paths))
                 if role != "main":
@@ -220,7 +258,8 @@ async def secure_response(request, call_next):
     response.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
                              "Referrer-Policy": "no-referrer",
                              "Permissions-Policy": "camera=(), microphone=(), geolocation=()"})
-    if not path.startswith("/static/"):
+    if not path.startswith("/static/") and not (response.status_code == 200 and re.fullmatch(
+            r'/api/v1/stores/[A-Za-z0-9_-]+/media/[a-f0-9]{32}\.(png|jpg|webp)', path)):
         response.headers["Cache-Control"] = "no-store"
     if os.getenv("RAG_HSTS_ENABLED") == "1" or os.getenv("RAG_ENV") == "production":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"

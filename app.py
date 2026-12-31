@@ -1,5 +1,6 @@
 import json
 import math
+import mimetypes
 import os
 import re
 from collections import Counter, OrderedDict
@@ -29,6 +30,9 @@ import payments
 import customer
 import merchant
 import migration
+import catalog
+import cart
+import media
 import production
 import shop
 import tickets
@@ -212,6 +216,8 @@ app = FastAPI(title="商家智能客服（本地演示）", lifespan=lifespan, d
 
 app.include_router(customer.router)
 app.include_router(commerce.router)
+app.include_router(cart.router)
+app.include_router(media.router)
 app.include_router(payments.router)
 app.include_router(after_sales.router)
 
@@ -644,6 +650,8 @@ def require_agent(role: str = Depends(get_role)):
 
 admin = APIRouter(prefix="/admin/api", dependencies=[Depends(require_agent)])
 admin.include_router(payments.admin)
+admin.include_router(catalog.admin)
+admin.include_router(media.admin)
 admin.include_router(after_sales.admin)
 admin.get("/stores/{store_id}/orders")(commerce.merchant_orders)
 admin.get("/stores/{store_id}/orders/{order_no}")(commerce.merchant_order)
@@ -766,6 +774,7 @@ def handle_conversation(cid: int, data: merchant.Reception):
 
 app.include_router(admin)
 static_dir = Path(__file__).parent / "static"
+mimetypes.add_type('text/javascript', '.js')
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 

@@ -421,7 +421,7 @@ class PhaseOne(MallFixture):
         self.product(price_cents=4200)
         error = self.api(ORDERS, self.cart(item(price=3800)), self.a, expected=409, code="PRICE_CHANGED")
         self.assertEqual(error["error"]["details"]["changed_items"],
-                         [dict(product_code="P-01", expected_price_cents=3800, current_price_cents=4200)])
+                         [dict(product_code="P-01", sku_id="sku_P-01_default", expected_price_cents=3800, current_price_cents=4200)])
         self.assertEqual((self.stock(), self.count("orders")), (50, 2))
 
     def test_order_07(self):

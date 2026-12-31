@@ -129,7 +129,7 @@ class PhaseThree(PaymentFixture):
     def test_sec_01(self):
         health = self.api("/healthz")
         self.assertEqual(datetime.fromisoformat(health.pop("timestamp")).utcoffset().total_seconds(), 0)
-        self.assertEqual(health, dict(status="ok", service="songyu-mall", schema_version=4))
+        self.assertEqual(health, dict(status="ok", service="songyu-mall", schema_version=5))
         self.assertEqual(self.api("/readyz"), dict(status="ready", checks=dict(main_db="ok", tickets_db="ok", config="ok", provider="ok")))
         for key, value in (("RAG_MERCHANT_DB", str(self.root / "absent.db")), ("RAG_TICKETS_DB", str(self.root)),
                            ("RAG_PAYMENT_WEBHOOK_SECRET", ""), ("RAG_MAINTENANCE_MODE", "1"), ("RAG_PAYMENT_PROVIDER", "unknown")):
@@ -210,6 +210,8 @@ class PhaseThree(PaymentFixture):
         self.assertIn("Request failed " + masked, output)
 
     def configure_production(self):
+        (self.root / 'media').mkdir(exist_ok=True)
+        os.environ['RAG_MEDIA_DIR'] = str(self.root / 'media')
         from Crypto.PublicKey import RSA
         private = self.root / "credential"
         public = self.root / "platform"
@@ -408,13 +410,13 @@ class PhaseThree(PaymentFixture):
             result = {}
             for path in self.root.glob("*.db"):
                 with closing(sqlite3.connect(path)) as db:
-                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
                     result[path.name] = list(db.iterdump())
             return result
         baseline = rows()
         self.cli("db_migrate", "--apply", "--backup-manifest", first["manifest"])
         self.assertEqual(rows(), baseline)
-        self.assertEqual(self.query("SELECT value FROM store_meta WHERE key='schema_version'"), [{"value": "4"}])
+        self.assertEqual(self.query("SELECT value FROM store_meta WHERE key='schema_version'"), [{"value": "5"}])
 
     def test_ops_03(self):
         manifest = self.backup()

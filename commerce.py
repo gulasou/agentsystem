@@ -7,11 +7,13 @@ import os
 import secrets
 import sqlite3
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, BeforeValidator
 
+import catalog
+from catalog import Amount, Image
+import media
 import merchant
 import migration
 import payment_ownership
@@ -22,21 +24,13 @@ from providers.logistics import fallback, logistics_provider, mask_tracking_text
 router = APIRouter()
 STORE = "/api/v1/stores/{store_id}"
 ADMIN = "/stores/{store_id}"
-Amount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Status = Literal["PENDING_PAYMENT", "CANCELED", "PAID", "SHIPPED", "COMPLETED", "AFTER_SALE_OPEN", "REFUNDED"]
 
 
-def image_path(value):
-    if not isinstance(value, str) or not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise ValueError("图片路径为空或含控制字符")
-    parts = urlsplit(value)
-    if (value.startswith("//") or "\\" in value or any(c.isspace() for c in value)
-            or (parts.scheme and (parts.scheme != "https" or not parts.hostname or parts.username))):
-        raise ValueError("仅支持相对图片路径或 HTTPS")
-    return value
-
-
-Image = Annotated[str, Field(max_length=2048), BeforeValidator(image_path)]
+def category_name(value):
+    if not isinstance(value, str) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+        raise ValueError('分类不能含控制字符')
+    return value.strip() or '其他'
 
 
 class Product(BaseModel):
@@ -49,21 +43,52 @@ class Product(BaseModel):
     unit_spec: str = Field("", max_length=200)
     primary_image_url: Image = ""
     gallery_urls: list[Image] = Field(default_factory=list, max_length=9)
+    category: Annotated[str, Field(max_length=30), BeforeValidator(category_name)] = '其他'
+    skus: list[catalog.ProductSku] | None = None
 
 
-def product_data(row):
+def product_data(db, row):
     result = dict(row)
     result["gallery_urls"] = json.loads(result.pop("gallery_urls_json"))
     result["is_sold_out"] = result["stock_qty"] == 0
-    return result
+    return result | catalog.summary(db, row['code'])
+
+
+def categories(db):
+    return [dict(row) for row in db.execute("""SELECT category name,count(*) product_count FROM products
+            WHERE status='ACTIVE' AND category<>'' GROUP BY category ORDER BY product_count DESC,name""")]
+
+
+@router.get(STORE + '/categories')
+def list_categories(store_id: str):
+    with merchant.database() as db:
+        rows = categories(db)
+        return dict(categories=rows, total_products=sum(row['product_count'] for row in rows))
+
+
+SORTS = {'default': '(stock_qty>0) DESC,updated_at DESC,code', 'price_asc': 'price_cents,code',
+         'price_desc': 'price_cents DESC,code', 'newest': 'created_at DESC,code',
+         'sales_desc': 'sold_count DESC,updated_at DESC,code'}
 
 
 @router.get(STORE + "/products")
-def products(store_id: str, q: str = "", page: Page = Depends()):
+def products(store_id: str, q: Annotated[str, Field(max_length=60)] = '', page: Page = Depends(),
+             category: Annotated[str, Field(max_length=30)] = '',
+             sort: Literal['default', 'price_asc', 'price_desc', 'newest', 'sales_desc'] = 'default'):
     with merchant.database() as db:
-        result = page.select(db, """SELECT * FROM products WHERE status='ACTIVE' AND
-                             (instr(lower(name),lower(?)) OR instr(lower(code),lower(?)))""", (q, q), "code")
-        result["items"] = [product_data(row) for row in result["items"]]
+        query = "SELECT * FROM products WHERE status='ACTIVE'"
+        params = []
+        if category.strip():
+            query += ' AND category=?'
+            params.append(category.strip())
+        if q.strip():
+            query += """ AND (instr(lower(name),lower(?)) OR instr(lower(code),lower(?)) OR instr(lower(summary),lower(?))
+                       OR EXISTS(SELECT 1 FROM product_skus WHERE product_code=products.code AND status='ACTIVE'
+                                 AND instr(lower(spec_name),lower(?))))"""
+            params.extend([q.strip()] * 4)
+        result = page.select(db, query, params, SORTS[sort])
+        result["items"] = [product_data(db, row) for row in result["items"]]
+        result['categories'] = categories(db)
         return result
 
 
@@ -73,7 +98,7 @@ def product(store_id: str, code: str):
         row = db.execute("SELECT * FROM products WHERE code=? AND status='ACTIVE'", (code,)).fetchone()
         if not row:
             raise HTTPException(404, "商品不存在")
-        return product_data(row)
+        return product_data(db, row) | dict(skus=catalog.skus(db, code, True), images=media.images(db, code))
 
 
 def put_product(store_id: str, code: str, body: Product):
@@ -82,12 +107,20 @@ def put_product(store_id: str, code: str, body: Product):
         existing = db.execute("SELECT * FROM products WHERE code=?", (code,)).fetchone()
         if not existing:
             raise HTTPException(404, "商品不存在")
-        data = product_data(existing) | body.model_dump(exclude_unset=True)
+        data = product_data(db, existing) | body.model_dump(exclude_unset=True)
+        if body.skus is not None:
+            catalog.replace_skus(db, code, body.skus)
+        else:
+            db.execute("""UPDATE product_skus SET price_cents=?,stock_qty=?,status=?,updated_at=?,version=version+1
+                          WHERE product_code=? AND is_default=1""", (body.price_cents, body.stock_qty, body.status, now(), code))
+        data['price_cents'], data['stock_qty'] = catalog.aggregate(db, code, False)
+        if media.images(db, code):
+            data.update(primary_image_url=existing['primary_image_url'], gallery_urls=json.loads(existing['gallery_urls_json']))
         db.execute("""UPDATE products SET name=:name,price_cents=:price_cents,stock_qty=:stock_qty,
                       status=:status,summary=:summary,unit_spec=:unit_spec,primary_image_url=:primary_image_url,
-                      gallery_urls_json=:gallery,updated_at=:stamp,version=version+1 WHERE code=:code""",
+                      gallery_urls_json=:gallery,category=:category,updated_at=:stamp,version=version+1 WHERE code=:code""",
                    {**data, "gallery": json.dumps(data["gallery_urls"]), "stamp": now()})
-        return product_data(db.execute("SELECT * FROM products WHERE code=?", (code,)).fetchone())
+        return product_data(db, catalog.require_product(db, code))
 
 
 def save_legacy_products(entries, create=False):
@@ -101,9 +134,13 @@ def save_legacy_products(entries, create=False):
                 except sqlite3.IntegrityError:
                     raise HTTPException(409, "商品已存在")
             else:
+                state = 'ACTIVE' if item['active'] and price is not None else 'OFF_SHELF'
+                db.execute("""UPDATE product_skus SET price_cents=CASE WHEN ?=(SELECT price_cents FROM products WHERE code=?)
+                              THEN price_cents ELSE ? END,status=?,updated_at=?,version=version+1
+                              WHERE product_code=? AND is_default=1""", (price or 0, code, price or 0, state, now(), code))
+                price, _ = catalog.aggregate(db, code, False)
                 db.execute("""UPDATE products SET name=?,price_cents=?,status=?,updated_at=?,version=version+1
-                              WHERE code=?""", (item["name"], price or 0,
-                              "ACTIVE" if item["active"] and price is not None else "OFF_SHELF", now(), code))
+                              WHERE code=?""", (item['name'], price, state, now(), code))
             db.execute("INSERT OR REPLACE INTO settings VALUES('products',?,?)",
                        (code, json.dumps(item, ensure_ascii=False)))
 
@@ -146,6 +183,7 @@ def legacy_catalog(catalog):
 class Item(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     product_code: str = Field(min_length=1, max_length=100)
+    sku_id: str | None = Field(None, min_length=1, max_length=128)
     qty: int = Field(ge=1, le=99)
     expected_unit_price_cents: Amount
 
@@ -229,11 +267,6 @@ def audit(db, number, previous, status, actor, user, reason, stamp):
 @router.post(STORE + "/orders", status_code=201)
 def checkout(user: User, body: Checkout, response: Response, store_id: str = "default"):
     store = merchant.current.get()
-    items = sorted(body.items, key=lambda item: item.product_code)
-    if len({item.product_code for item in items}) != len(items):
-        fail(422, "INVALID_ORDER_ITEMS", "同一商品不能重复提交")
-    payload = {"address_id": body.address_id, "items": [i.model_dump() for i in items]}
-    digest = merchant.session_digest(json.dumps(payload, sort_keys=True, separators=(",", ":"))).hex()
     with merchant.database() as db:
         if store.id:
             db.execute("ATTACH DATABASE ? AS accounts_db", (str(merchant.account_path()),))
@@ -241,49 +274,71 @@ def checkout(user: User, body: Checkout, response: Response, store_id: str = "de
         row = db.execute("""SELECT order_no,request_payload_hash FROM orders
                             WHERE store_id=? AND customer_id=? AND client_request_id=?""",
                          (store_key(), user, body.client_request_id)).fetchone()
+        previous = {}
         if row:
-            if digest != row["request_payload_hash"]:
-                fail(409, "DUPLICATE_REQUEST_CONFLICT", "订单信息已变更，请重新提交")
+            for old in db.execute('SELECT product_code,sku_id FROM order_items WHERE order_no=?', (row['order_no'],)):
+                previous.setdefault(old['product_code'], []).append(old['sku_id'])
+        for item in body.items:
+            if not item.sku_id:
+                saved = previous.get(item.product_code, [])
+                item.sku_id = saved[0] if len(saved) == 1 else catalog.default_id(db, item.product_code)
+        items = sorted(body.items, key=lambda item: (item.product_code, item.sku_id or ''))
+        if len({item.sku_id or item.product_code for item in items}) != len(items):
+            fail(422, 'INVALID_ORDER_ITEMS', '同一规格不能重复提交')
+        payload = {'address_id': body.address_id, 'items': [item.model_dump(exclude={'sku_id'} if item.sku_id == '' else set())
+                                                            for item in items]}
+        digest = merchant.session_digest(json.dumps(payload, sort_keys=True, separators=(',', ':'))).hex()
+        if row:
+            if digest != row['request_payload_hash']:
+                fail(409, 'DUPLICATE_REQUEST_CONFLICT', '订单信息已变更，请重新提交')
             response.status_code = 200
-            expire(db, user, row["order_no"])
-            return {**detail(db, row["order_no"]), "idempotent_replay": True}
+            expire(db, user, row['order_no'])
+            return {**detail(db, row['order_no']), 'idempotent_replay': True}
         address = owned_address(db, user, body.address_id, checkout=True)
         snapshot = json.dumps({k: address[k] for k in ADDRESS_FIELDS}, ensure_ascii=False)
         lines, changed = [], []
         total = 0
         for item in items:
             code = item.product_code
-            p = db.execute("SELECT * FROM products WHERE code=?", (code,)).fetchone()
-            if not p:
-                raise HTTPException(404, "商品不存在")
-            if p["status"] != "ACTIVE":
-                fail(409, "PRODUCT_UNAVAILABLE", "商品已下架", product_code=code)
-            price = p["price_cents"]
+            product = catalog.require_product(db, code)
+            if product['status'] != 'ACTIVE':
+                fail(409, 'PRODUCT_UNAVAILABLE', '商品已下架', product_code=code, sku_id=item.sku_id)
+            sku = db.execute("SELECT * FROM product_skus WHERE product_code=? AND sku_id=? AND status='ACTIVE'",
+                             (code, item.sku_id)).fetchone()
+            if not sku:
+                fail(409, 'SKU_UNAVAILABLE', '该规格已失效', product_code=code, sku_id=item.sku_id)
+            price = sku['price_cents']
             if item.expected_unit_price_cents != price:
-                changed.append({"product_code": code, "expected_price_cents": item.expected_unit_price_cents,
-                                "current_price_cents": price})
+                changed.append(dict(product_code=code, sku_id=item.sku_id, expected_price_cents=item.expected_unit_price_cents,
+                                    current_price_cents=price))
             total += price * item.qty
-            lines.append((code, p["name"], p["primary_image_url"], price, item.qty, price * item.qty))
+            lines.append((code, product['name'], product['primary_image_url'], price, item.qty, price * item.qty,
+                          item.sku_id, sku['spec_name'], sku['image_url'] or product['primary_image_url']))
         if changed:
-            fail(409, "PRICE_CHANGED", "商品价格已更新，请重新确认后再提交", changed_items=changed)
+            fail(409, 'PRICE_CHANGED', '商品价格已更新，请重新确认后再提交', changed_items=changed, **changed[0])
         if total > 2**63 - 1:
             fail(422, "INVALID_ORDER_ITEMS", "订单金额超出范围")
         created = datetime.now(timezone.utc)
         stamp = created.isoformat()
         deadline = (created + timedelta(minutes=30)).isoformat()
         for item in items:
-            if not db.execute("""UPDATE products SET stock_qty=stock_qty-?,updated_at=?,version=version+1
-                                 WHERE code=? AND status='ACTIVE' AND stock_qty>=?""",
-                              (item.qty, stamp, item.product_code, item.qty)).rowcount:
-                stock = db.execute("SELECT stock_qty FROM products WHERE code=?", (item.product_code,)).fetchone()[0]
-                fail(409, "INSUFFICIENT_STOCK", "库存不足", product_code=item.product_code, available_stock=stock)
+            if not db.execute("""UPDATE product_skus SET stock_qty=stock_qty-?,updated_at=?,version=version+1
+                                 WHERE sku_id=? AND status='ACTIVE' AND stock_qty>=?""",
+                              (item.qty, stamp, item.sku_id, item.qty)).rowcount:
+                stock = db.execute('SELECT stock_qty FROM product_skus WHERE sku_id=?', (item.sku_id,)).fetchone()[0]
+                fail(409, 'INSUFFICIENT_STOCK', '库存不足', product_code=item.product_code,
+                     sku_id=item.sku_id, available_stock=stock)
+            catalog.aggregate(db, item.product_code, False)
+            db.execute('DELETE FROM cart_items WHERE store_id=? AND customer_id=? AND sku_id=? AND selected=1',
+                       (store_key(), user, item.sku_id))
         number = created.strftime("SY%Y%m%d%H%M%S") + f"{secrets.randbelow(10**10):010d}"
         db.execute("""INSERT INTO orders(order_no,store_id,customer_id,client_request_id,request_payload_hash,
                       status,subtotal_cents,payable_cents,address_snapshot_json,payment_deadline_at,created_at,updated_at)
                       VALUES(?,?,?,?,?,'PENDING_PAYMENT',?,?,?,?,?,?)""",
                    (number, store_key(), user, body.client_request_id, digest, total, total, snapshot, deadline, stamp, stamp))
         db.executemany("""INSERT INTO order_items(order_no,product_code,product_name_snapshot,product_image_snapshot,
-                          unit_price_cents_snapshot,qty,line_total_cents) VALUES(?,?,?,?,?,?,?)""",
+                          unit_price_cents_snapshot,qty,line_total_cents,sku_id,sku_name_snapshot,sku_image_snapshot)
+                          VALUES(?,?,?,?,?,?,?,?,?,?)""",
                        [(number, *line) for line in lines])
         audit(db, number, None, "PENDING_PAYMENT", "CUSTOMER", user, None, stamp)
         return {**detail(db, number), "idempotent_replay": False}
@@ -307,10 +362,18 @@ def restore_inventory(db, number, stamp):
     if not db.execute("UPDATE orders SET inventory_restored=1 WHERE order_no=? AND inventory_restored=0",
                       (number,)).rowcount:
         return
-    for item in db.execute("SELECT product_code,qty FROM order_items WHERE order_no=?", (number,)):
-        if not db.execute("""UPDATE products SET stock_qty=stock_qty+?,updated_at=?,version=version+1
-                             WHERE code=?""", (item["qty"], stamp, item["product_code"])).rowcount:
-            fail(409, "PRODUCT_UNAVAILABLE", "无法回补库存")
+    for item in db.execute('SELECT product_code,sku_id,qty FROM order_items WHERE order_no=?', (number,)):
+        sku_id = item['sku_id'] or catalog.default_id(db, item['product_code'])
+        if not db.execute("""UPDATE product_skus SET stock_qty=stock_qty+?,updated_at=?,version=version+1
+                             WHERE sku_id=? AND product_code=?""", (item['qty'], stamp, sku_id, item['product_code'])).rowcount:
+            fail(409, 'PRODUCT_UNAVAILABLE', '无法回补库存')
+        catalog.aggregate(db, item['product_code'], False)
+
+
+def sales(db, number, direction):
+    db.execute("""UPDATE products SET sold_count=max(0,sold_count+?*sales.qty) FROM
+                  (SELECT product_code,sum(qty) qty FROM order_items WHERE order_no=? GROUP BY product_code) sales
+                  WHERE products.code=sales.product_code""", (direction, number))
 
 
 def deadline(stamp, setting):
@@ -462,11 +525,12 @@ def cancel(store_id: str, user: User, order_no: str, body: Cancel | None = None)
 def mall(user: str | None = Depends(optional_customer)):
     store = merchant.current.get()
     with merchant.database() as db:
-        catalog = [{**product_data(r), "id": r["code"], "cents": r["price_cents"],
+        category_rows = categories(db)
+        catalog = [{**product_data(db, r), "id": r["code"], "cents": r["price_cents"],
                     "specs": store.catalog.get(r["code"], {}).get("specs", {})}
                    for r in db.execute("SELECT * FROM products WHERE status='ACTIVE' ORDER BY code")]
     history = orders(store.id, user, None, Page())["items"] if user else []
-    return {"id": store.id, "name": store.name, "products": catalog,
+    return {"id": store.id, "name": store.name, "products": catalog, "categories": category_rows,
             "orders": [{**o, "number": o["order_no"], "total": o["payable_cents"], "created": o["created_at"]}
                        for o in history]}
 

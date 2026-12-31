@@ -380,8 +380,8 @@ class PhaseTwo(PaymentFixture):
             result = self.review(sale, APPROVE, "confirm-return")
             self.assertEqual([r["to_status"] for r in result["logs"]], ["REQUESTED", "AWAITING_RETURN_SHIPMENT",
                              "RETURN_IN_TRANSIT", "RETURN_RECEIVED", "REFUNDING", "REFUNDED"])
-            self.assertEqual((self.order(n)["status"], self.stock()), ("REFUNDED", stock))
-            self.assertEqual(self.order(n)["inventory_restored"], 0)
+            self.assertEqual((self.order(n)["status"], self.stock()), ("REFUNDED", stock + 1))
+            self.assertEqual(self.order(n)["inventory_restored"], 1)
 
     def test_as_05(self):
         n = self.place()

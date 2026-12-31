@@ -42,6 +42,7 @@ def inspect_db(path, verify=False):
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in (
             "accounts", "sessions", "customers", "customer_addresses", "settings", "products", "orders", "order_items",
+            "product_skus", "product_images", "cart_items",
             "order_status_logs", "after_sales", "after_sale_logs", "payment_intents", "payment_transactions",
             "refund_transactions", "payment_ownership", "order_shipment_events", "tickets", "conversations", "messages") if name in tables}
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -63,7 +64,27 @@ def snapshot(source, destination):
         dst.execute("PRAGMA journal_mode=DELETE")
 
 
-def verify(manifest):
+def media_files(root, paths, check_references=True):
+    stores = {'default': paths['main']} | {role[6:]: db for role, db in paths.items() if role.startswith('store-')}
+    files = {}
+    check(root.resolve() == root.absolute())
+    for store, path in stores.items():
+        folder = root / store
+        check(folder.resolve() == folder.absolute())
+        for image in sorted(folder.glob('*')):
+            check(image.is_file() and image.resolve() == image.absolute()
+                  and re.fullmatch(r'[a-zA-Z0-9_-]+\.(png|jpg|webp)', image.name))
+            files[store + '/' + image.name] = digest(image)
+        if not check_references:
+            continue
+        with production.connect(path) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='product_images'").fetchone():
+                for name, sha in db.execute('SELECT file_name,sha256 FROM product_images'):
+                    check(files.get(store + '/' + name) == sha)
+    return files
+
+
+def verify(manifest, include_media=False):
     data = json.loads(manifest.read_text(encoding="utf-8"))
     check(data["service"] == "songyu-mall" and isinstance(data["files"], list))
     check(datetime.fromisoformat(data["created_at"]).utcoffset() == timedelta(0))
@@ -85,10 +106,15 @@ def verify(manifest):
         paths[role] = path
     check(paths.keys() == production.databases(paths["main"]).keys())
     check(data["schema_version"] == inspect_db(paths["main"])["schema_version"])
+    if include_media or 'media_files' in data:
+        media = manifest.parent / 'media'
+        check(media.is_dir() and data['media_files'] == media_files(media, paths, check_references=False))
+        check({path.relative_to(media).as_posix() for path in media.rglob('*') if not path.is_dir()}
+              == set(data['media_files']))
     return paths
 
 
-def backup(output, tag="backup", verify_files=True, retention_days=None):
+def backup(output, tag="backup", verify_files=True, retention_days=None, include_media=False, emergency=False):
     check(output and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tag))
     check(retention_days is None or retention_days > 0)
     root = Path(output).resolve()
@@ -106,6 +132,17 @@ def backup(output, tag="backup", verify_files=True, retention_days=None):
         files.append(dict(role=role, filename=path.name, bytes=path.stat().st_size, sha256=digest(path), **inspect_db(path)))
     manifest = folder / "manifest.json"
     data = dict(service="songyu-mall", created_at=stamp.isoformat(), schema_version=files[0]["schema_version"], files=files)
+    if include_media or os.getenv('RAG_MEDIA_DIR'):
+        media = production.media_root()
+        check(not root.is_relative_to(media))
+        snapshots = {entry['role']: folder / entry['filename'] for entry in files}
+        data['media_files'] = media_files(media, snapshots, check_references=not emergency)
+        (folder / 'media').mkdir()
+        for name, sha in data['media_files'].items():
+            destination = folder / 'media' / name
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copyfile(media / name, destination)
+            check(digest(destination) == sha)
     manifest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     if verify_files or retention_days:
         verify(manifest)
@@ -117,8 +154,12 @@ def backup(output, tag="backup", verify_files=True, retention_days=None):
                 continue
             try:
                 paths = verify(old)
-                created = datetime.fromisoformat(json.loads(old.read_text(encoding="utf-8"))["created_at"])
-                if created < stamp - timedelta(days=retention_days) and set(old.parent.iterdir()) == {*paths.values(), old}:
+                previous = json.loads(old.read_text(encoding='utf-8'))
+                created = datetime.fromisoformat(previous['created_at'])
+                expected = {*paths.values(), old}
+                if 'media_files' in previous:
+                    expected.add(old.parent / 'media')
+                if created < stamp - timedelta(days=retention_days) and set(old.parent.iterdir()) == expected:
                     shutil.rmtree(old.parent)
             except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
                 continue
@@ -150,10 +191,15 @@ def migrate(paths):
                 db.execute(f"PRAGMA user_version={migration.SCHEMA_VERSION}")
             production.integrity(db)
             for name, count in before["row_counts"].items():
-                check(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] == count)
+                actual = db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                check(actual >= count if name == 'product_skus' else actual == count)
             check(db.execute("PRAGMA user_version").fetchone()[0] == migration.SCHEMA_VERSION)
             changes[role] = dict(before=before["schema_version"], after=migration.SCHEMA_VERSION,
                                  row_counts=before["row_counts"])
+            if role != 'tickets':
+                count = db.execute('SELECT count(*) FROM product_skus').fetchone()[0]
+                changes[role]['catalog'] = dict(created='product_skus' not in before['row_counts'],
+                                                backfilled=count - before['row_counts'].get('product_skus', 0))
         branches = ((role.removeprefix("store-"), db) for role, db in connections.items() if role.startswith("store-"))
         main = connections["main"]
         changes["main"]["payment_ownership"] = payment_ownership.reconcile(main, branches, upgrade=True)

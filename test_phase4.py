@@ -331,6 +331,7 @@ class PhaseFour(PaymentFixture):
             result = self.sync(row)
             self.assertEqual(result, dict(order_no=row["order_no"], order_status="PAID", payment_status="SUCCEEDED",
                                           synced_from_provider=True, provider=channel, provider_trade_no=self.trade,
+                                          checked_intent_count=1, matched_intent_ids=[row['intent_id']],
                                           late_payment=None, duplicate_payment=None))
             count = len(self.calls)
             self.assertFalse(self.sync(row)["synced_from_provider"])
@@ -794,7 +795,9 @@ class PhaseFour(PaymentFixture):
             self.assertIn("127.0.0.1:8075", (ROOT / "deploy" / name).read_text(encoding="utf-8"))
 
     def production_config(self):
+        (self.root / 'media').mkdir(exist_ok=True)
         config = self.config | environment(self.root) | dict(RAG_ENV="production", RAG_PAYMENT_WEBHOOK_SECRET=self.key,
+                    RAG_MEDIA_DIR=str(self.root / 'media'),
                     RAG_PAYMENT_ENABLED_PROVIDERS="wechat_pay,alipay", RAG_PAYMENT_SANDBOX_ENABLED="0")
         for name in config:
             if name.endswith("_URL") and config[name]:
@@ -911,6 +914,10 @@ class PhaseFour(PaymentFixture):
         self.query("DROP TABLE payment_ownership")
         stores = list(self.root.glob("merchant*.db"))
         self.assertEqual(len(stores), 3)
+        for path in stores:
+            self.query("UPDATE store_meta SET value='4' WHERE key='schema_version'", path=path)
+        for path in self.root.glob('*.db'):
+            self.query('PRAGMA user_version=4', path=path)
         if version == 3:
             for path in stores:
                 self.query("DROP INDEX idx_pi_provider_out_trade_no", path=path)
@@ -946,7 +953,7 @@ class PhaseFour(PaymentFixture):
         with patch.dict(os.environ, self.production_config()):
             self.cli("preflight_check", "--env", "production", "--json")
         for path in stores:
-            self.assertEqual(self.query("PRAGMA user_version", path=path)[0]["user_version"], 4)
+            self.assertEqual(self.query("PRAGMA user_version", path=path)[0]["user_version"], 5)
             self.assertTrue(self.query("SELECT 1 FROM sqlite_master WHERE name='idx_pi_provider_out_trade_no'", path=path))
         if version == 3:
             self.assertEqual(self.query("SELECT provider_channel,provider_out_trade_no FROM payment_intents"),

@@ -200,12 +200,100 @@ INDEXES = (
 )
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+CATALOG_INDEXES = (
+    "INDEX idx_products_status_cat_price ON products(status,category,price_cents ASC,code ASC)",
+    "INDEX idx_products_status_cat_sales ON products(status,category,sold_count DESC,updated_at DESC,code ASC)",
+    "INDEX idx_products_status_created ON products(status,created_at DESC,code ASC)",
+    "INDEX idx_pimg_product_sort ON product_images(product_code,is_primary DESC,sort_order ASC,id ASC)",
+    "UNIQUE INDEX idx_pimg_primary_unique ON product_images(product_code) WHERE is_primary=1",
+    "INDEX idx_psku_product_status_sort ON product_skus(product_code,status,sort_order ASC,sku_id ASC)",
+    "UNIQUE INDEX idx_psku_default_unique ON product_skus(product_code) WHERE is_default=1",
+    "INDEX idx_cart_store_cust_updated ON cart_items(store_id,customer_id,updated_at DESC)",
+)
+
+
+def check_catalog(db):
+    for definition in CATALOG_INDEXES:
+        name = definition.split(' ON ')[0].split()[-1]
+        row = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+        if not row or ''.join(row[0].lower().split()) != 'create' + ''.join(definition.lower().split()):
+            raise ValueError(name)
+    if not any([col[2] for col in db.execute('SELECT * FROM pragma_index_info(?)', (idx[1],))]
+               == ['store_id', 'customer_id', 'sku_id'] for idx in db.execute('PRAGMA index_list(cart_items)').fetchall()
+               if idx[2] and not idx[4]):
+        raise ValueError('cart_items')
+    db.execute('SELECT category,sold_count FROM products LIMIT 0')
+    db.execute('SELECT sku_id,sku_name_snapshot,sku_image_snapshot FROM order_items LIMIT 0')
+    db.execute('SELECT file_name,url,mime_type,size_bytes,width,height,sha256 FROM product_images LIMIT 0')
+    db.execute('SELECT spec_name,spec_attrs_json,price_cents,stock_qty,image_url,version,retired FROM product_skus LIMIT 0')
+    db.execute('SELECT product_code,qty,selected FROM cart_items LIMIT 0')
+
+
+def upgrade_catalog(db):
+    schema_statements(db, """
+        CREATE TABLE IF NOT EXISTS product_images (
+            id TEXT PRIMARY KEY, product_code TEXT NOT NULL REFERENCES products(code), file_name TEXT NOT NULL UNIQUE,
+            url TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
+            width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL,
+            is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN (0,1)), sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS product_skus (
+            sku_id TEXT PRIMARY KEY, product_code TEXT NOT NULL REFERENCES products(code), spec_name TEXT NOT NULL,
+            spec_attrs_json TEXT NOT NULL DEFAULT '{}', price_cents INTEGER NOT NULL CHECK(price_cents>=0),
+            stock_qty INTEGER NOT NULL DEFAULT 0 CHECK(stock_qty>=0),
+            status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','OFF_SHELF')), image_url TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0 CHECK(is_default IN (0,1)), sort_order INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1))
+        );
+        CREATE TABLE IF NOT EXISTS cart_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, store_id TEXT NOT NULL, customer_id TEXT NOT NULL,
+            product_code TEXT NOT NULL, sku_id TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty BETWEEN 1 AND 99),
+            selected INTEGER NOT NULL DEFAULT 1 CHECK(selected IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            UNIQUE(store_id,customer_id,sku_id)
+        );
+    """)
+    columns = {row[1] for row in db.execute('PRAGMA table_info(products)')}
+    if 'category' not in columns:
+        db.execute("ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT '其他'")
+    if 'sold_count' not in columns:
+        db.execute('ALTER TABLE products ADD COLUMN sold_count INTEGER NOT NULL DEFAULT 0 CHECK(sold_count>=0)')
+        db.execute("""WITH sales AS (SELECT product_code,sum(qty) qty FROM order_items JOIN orders USING(order_no)
+                      WHERE paid_at IS NOT NULL AND status NOT IN ('REFUNDED','CANCELED') GROUP BY product_code)
+                      UPDATE products SET sold_count=sales.qty FROM sales WHERE products.code=sales.product_code""")
+    fields = {row[1] for row in db.execute('PRAGMA table_info(order_items)')}
+    for field in ('sku_id', 'sku_name_snapshot', 'sku_image_snapshot'):
+        if field not in fields:
+            db.execute(f"ALTER TABLE order_items ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+    for definition in CATALOG_INDEXES:
+        db.execute('CREATE ' + definition.replace('INDEX ', 'INDEX IF NOT EXISTS ', 1))
+    check_catalog(db)
+    populate_skus(db)
+    db.execute("UPDATE products SET stock_qty=0 WHERE status='OFF_SHELF' AND stock_qty>0 AND NOT EXISTS"
+               "(SELECT 1 FROM product_skus WHERE product_code=products.code AND status='ACTIVE')")
+
+
+def populate_skus(db, code=None):
+    db.execute("""INSERT INTO product_skus(sku_id,product_code,spec_name,price_cents,stock_qty,status,is_default,created_at,updated_at)
+                  SELECT 'sku_'||code||'_default',code,coalesce(nullif(unit_spec,''),'默认规格'),price_cents,stock_qty,
+                         status,1,created_at,updated_at FROM products
+                  WHERE """ + ('code=?' if code else 'NOT EXISTS(SELECT 1 FROM product_skus WHERE product_code=products.code)'),
+               (code,) if code else ())
 
 
 def upgrade_store(db):
     db.execute("CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
     db.execute("INSERT OR IGNORE INTO store_meta VALUES('index_version','1',?)", (now(),))
+    upgrade_catalog(db)
+    previous = db.execute("SELECT sql FROM sqlite_master WHERE name='bump_products_UPDATE'").fetchone()
+    if previous and 'UPDATE OF' not in previous[0]:
+        db.execute('DROP TRIGGER bump_products_UPDATE')
+    db.execute("""CREATE TRIGGER IF NOT EXISTS bump_products_UPDATE AFTER UPDATE OF name,summary,unit_spec,price_cents,status,
+                  primary_image_url,gallery_urls_json,category ON products BEGIN UPDATE store_meta SET value=value+1,
+                  updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE key='index_version'; END""")
     for definition in INDEXES:
         db.execute("CREATE INDEX IF NOT EXISTS " + definition)
     for table in ("settings", "products"):
@@ -242,6 +330,10 @@ def insert_product(db, code, item, store_id):
                (code, item["name"], item.get("summary", ""), item.get("unit_spec", ""), price or 0,
                 item.get("stock_qty", 50), "ACTIVE" if active else "OFF_SHELF",
                 item.get("primary_image_url") or image, json.dumps(item.get("gallery_urls", [])), stamp, stamp))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='product_skus'").fetchone():
+        populate_skus(db, code)
+        if not active:
+            db.execute('UPDATE products SET stock_qty=0 WHERE code=?', (code,))
 
 
 def import_order(db, store_id, number, order, device):

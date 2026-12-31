@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import commerce
 import merchant
+import production
 import payment_ownership as ownership
 from commerce import ADMIN, STORE, Amount, locked_order, readonly, store_key, stores
 from commerce import payment_conflict as conflict
@@ -70,19 +71,38 @@ def intent(store_id: str, order_no: str, user: User, body: Intent, response: Res
                        (intent_id, *args, order_no, order["payable_cents"], order["currency"],
                         order["payment_deadline_at"], stamp, stamp, channel, channel, number))
             row = db.execute("SELECT * FROM payment_intents WHERE rowid=last_insert_rowid()").fetchone()
-        if channel == "WECHAT_PAY":
-            key = "prepay:" + row["intent_id"]
-            saved = db.execute("SELECT value FROM store_meta WHERE key=?", (key,)).fetchone()
-            if saved:
-                payload = json.loads(saved[0])
-            else:
-                payload = payment_call(provider.create_payment_intent, dict(row))
-                db.execute("""DELETE FROM store_meta WHERE key LIKE 'prepay:%' AND NOT EXISTS
-                              (SELECT 1 FROM payment_intents WHERE intent_id=substr(key,8) AND expires_at>?)""", (now(),))
-                db.execute("INSERT INTO store_meta VALUES(?,?,?)", (key, json.dumps(payload), now()))
-        else:
-            payload = payment_call(provider.create_payment_intent, dict(row))
-        return {**row, **payload, "sandbox_enabled": sandbox and provider.can_auto_refund}
+        key = 'prepay:' + row['intent_id']
+        if sandbox:
+            return {**row, **payment_call(provider.create_payment_intent, dict(row)), 'sandbox_enabled': provider.can_auto_refund}
+        saved = db.execute('SELECT value FROM store_meta WHERE key=?', (key,)).fetchone()
+        if saved:
+            return {**row, **json.loads(saved[0]), 'sandbox_enabled': False}
+        if row['status'] == 'FAILED':
+            if db.execute('SELECT 1 FROM payment_transactions WHERE intent_id=?', (row['intent_id'],)).fetchone():
+                fail(409, 'PAYMENT_INTENT_CONFLICT', '请使用新的支付请求编号')
+            db.execute("UPDATE payment_intents SET status='CREATED',updated_at=? WHERE intent_id=?", (now(), row['intent_id']))
+    try:
+        payload = payment_call(provider.create_payment_intent, dict(row))
+    except HTTPException:
+        with merchant.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("""UPDATE payment_intents SET status='FAILED',updated_at=? WHERE intent_id=? AND status='CREATED'
+                          AND NOT EXISTS(SELECT 1 FROM store_meta WHERE key=?)""", (now(), row['intent_id'], key))
+        raise
+    with locked_order(order_no, user, payment=True) as (db, order):
+        commerce.require_state(order, 'PENDING_PAYMENT')
+        current = db.execute('SELECT * FROM payment_intents WHERE intent_id=?', (row['intent_id'],)).fetchone()
+        if (not current or current['order_no'] != order_no or current['customer_id'] != user
+                or current['provider_out_trade_no'] != row['provider_out_trade_no'] or current['status'] != 'CREATED'
+                or current['amount_cents'] != order['payable_cents']):
+            conflict()
+        verify_intent(db, current)
+        if channel == 'WECHAT_PAY':
+            db.execute("""DELETE FROM store_meta WHERE key LIKE 'prepay:%' AND NOT EXISTS
+                          (SELECT 1 FROM payment_intents WHERE intent_id=substr(key,8) AND expires_at>?)""", (now(),))
+            db.execute('INSERT OR IGNORE INTO store_meta VALUES(?,?,?)', (key, json.dumps(payload), now()))
+            payload = json.loads(db.execute('SELECT value FROM store_meta WHERE key=?', (key,)).fetchone()[0])
+        return {**current, **payload, 'sandbox_enabled': False}
 
 
 @router.get(STORE + "/orders/{order_no}/payment")
@@ -226,7 +246,7 @@ def record(store, provider, event, raw, nonce, stamp, out_trade_no=None):
                     nonce, int(stamp), hashlib.sha256(raw).hexdigest(), expected, max(0, event.paid_cents), event.currency,
                     status, "EXCEPTION" if exception else "MATCHED", exception, event.model_dump_json(),
                     paid_at, stamp_now, stamp_now, channel))
-        db.execute("""UPDATE payment_intents SET status=?,updated_at=? WHERE intent_id=? AND status='CREATED'""",
+        db.execute("""UPDATE payment_intents SET status=?,updated_at=? WHERE intent_id=? AND status IN ('CREATED','EXPIRED','CANCELED')""",
                    ("FAILED" if status in ("FAILED", "AMOUNT_MISMATCH") else "SUCCEEDED", stamp_now, event.intent_id))
         if exception:
             db.execute("UPDATE orders SET payment_exception_flag=1,updated_at=? WHERE order_no=?", (stamp_now, number))
@@ -234,6 +254,7 @@ def record(store, provider, event, raw, nonce, stamp, out_trade_no=None):
             db.commit()  # The exception ledger must survive the HTTP 409.
             fail(409, exception, "实付金额或币种与订单不一致", txn_id=txn_id, idempotent_replay=False)
         if status == "SUCCEEDED":
+            commerce.sales(db, number, 1)
             db.execute("""UPDATE orders SET status='PAID',paid_at=?,paid_amount_cents=?,updated_at=?
                           WHERE order_no=?""", (paid_at, expected, stamp_now, number))
             db.execute("""UPDATE payment_intents SET status='CANCELED',updated_at=?
@@ -320,23 +341,47 @@ async def wechat_webhook(request: Request):
 @router.post(STORE + "/orders/{order_no}/payment/sync")
 def sync_payment(store_id: str, order_no: str, user: User):
     store = merchant.current.get()
-    with readonly(store) as db:
+    try:
+        limit = production.sync_limit()
+    except ValueError:
+        limit = 0
+    if not 1 <= limit <= 10:
+        fail(503, 'PROVIDER_CONFIG_INVALID', '支付巡检数量配置无效')
+    with commerce.payment_database(store) as db:
+        db.execute('BEGIN IMMEDIATE')
         commerce.check_order(db, order_no, user)
-        state = db.execute("SELECT status FROM orders WHERE order_no=?", (order_no,)).fetchone()[0]
-        row = db.execute("""SELECT * FROM payment_intents WHERE order_no=?
-                            ORDER BY provider='SANDBOX',rowid DESC LIMIT 1""", (order_no,)).fetchone()
-    channel = row["provider"] if row else None
-    queried = False
-    status = "PENDING"
-    if state in ("PENDING_PAYMENT", "CANCELED") and channel in ("WECHAT_PAY", "ALIPAY"):
-        provider = payment_provider(channel)
-        data = payment_call(provider.query_payment, None, row["provider_out_trade_no"] or order_no)
-        queried, status = True, data["status"]
-        if status == "SUCCEEDED":
-            target, matched = match_intent(channel, data["out_trade_no"])
-            if target.id != store.id or matched["intent_id"] != row["intent_id"]:
-                conflict()
-            real_payment(store, provider, row, data)
+        rows = db.execute("""SELECT * FROM payment_intents WHERE order_no=? AND provider IN ('WECHAT_PAY','ALIPAY')
+                             AND provider_out_trade_no<>'' AND status NOT IN ('SUCCEEDED','CLOSED','FAILED')
+                             ORDER BY created_at DESC,rowid DESC LIMIT ?""", (order_no, limit)).fetchall()
+        for row in rows:
+            verify_intent(db, row)
+        latest = db.execute("SELECT provider FROM payment_intents WHERE order_no=? ORDER BY provider='SANDBOX',rowid DESC LIMIT 1",
+                            (order_no,)).fetchone()
+    channel = latest[0] if latest else None
+    matches = []
+    status = 'PENDING'
+    error = None
+    for index, row in enumerate(rows):
+        try:
+            provider = payment_provider(row['provider'])
+            data = payment_call(provider.query_payment, None, row['provider_out_trade_no'])
+            if not index:
+                status = data['status']
+            if data['status'] == 'SUCCEEDED':
+                target, matched = match_intent(row['provider'], data['out_trade_no'])
+                if target.id != store.id or matched['intent_id'] != row['intent_id']:
+                    conflict()
+                real_payment(store, provider, row, data)
+                matches.append(row['intent_id'])
+            elif data['status'] in ('CLOSED', 'FAILED'):
+                with merchant.database() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute("""UPDATE payment_intents SET status=?,updated_at=? WHERE intent_id=?
+                                  AND status IN ('CREATED','CANCELED','EXPIRED')""", (data['status'], now(), row['intent_id']))
+        except HTTPException as exc:
+            error = error or exc
+    if error:
+        raise error
     with locked_order(order_no, user) as (db, order):
         txn = db.execute("""SELECT provider,provider_trade_no FROM payment_transactions WHERE order_no=?
                             AND (status='SUCCEEDED' OR status LIKE 'LATE_PAID_%') ORDER BY rowid DESC LIMIT 1""",
@@ -346,7 +391,8 @@ def sync_payment(store_id: str, order_no: str, user: User):
         elif order["status"] == "CANCELED":
             status = "CLOSED"
         result = dict(order_no=order_no, order_status=order["status"], payment_status=status,
-                      synced_from_provider=queried, provider=txn["provider"] if txn else channel,
+                      synced_from_provider=bool(rows), provider=txn["provider"] if txn else channel,
+                      checked_intent_count=len(rows), matched_intent_ids=matches,
                       provider_trade_no=txn["provider_trade_no"] if txn else None)
         commerce.add_progress(db, result)
         result.pop("after_sale")
@@ -429,6 +475,10 @@ def original_trade(db, refund):
 def finish_refund(db, refund, failed):
     trade = original_trade(db, refund)
     provider = payment_provider(trade["provider"])
+    if not isinstance(provider, SandboxPaymentProvider):
+        db.execute("""UPDATE refund_transactions SET status='PENDING',attempt_count=attempt_count+1,
+                      provider_refund_no=NULL,failure_reason=NULL,updated_at=? WHERE refund_id=?""", (now(), refund['refund_id']))
+        db.commit()
     try:
         result = payment_call(provider.refund, {**refund, **trade, "reason": refund["trigger_source"],
                                                 "simulate_refund_fail": failed})
@@ -436,7 +486,31 @@ def finish_refund(db, refund, failed):
         if error.status_code != 503 or isinstance(provider, SandboxPaymentProvider):
             raise
         result = dict(status="PENDING", provider_refund_no=None, failure_reason="渠道受理结果未知，请查单确认")
-    return settle_refund(db, refund, trade, result, True)
+    if isinstance(provider, SandboxPaymentProvider):
+        return settle_refund(db, refund, trade, result, True)
+    return apply_gateway_refund(db, refund, trade, result, refund['attempt_count'] + 1)
+
+
+def apply_gateway_refund(db, refund, trade, result, attempt):
+    db.execute('BEGIN IMMEDIATE')
+    current = db.execute('SELECT * FROM refund_transactions WHERE refund_id=?', (refund['refund_id'],)).fetchone()
+    if (not current or any(current[key] != refund[key] for key in ('order_no', 'payment_txn_id', 'idempotency_key',
+                                                                  'refund_cents', 'currency', 'after_sale_no'))
+            or original_trade(db, current) != trade):
+        conflict()
+    if trade['provider'] == 'WECHAT_PAY':
+        ownership.require(db, refund_owner(current))
+    if current['status'] != 'PENDING' or current['attempt_count'] != attempt:
+        return dict(current)
+    order = db.execute('SELECT * FROM orders WHERE order_no=?', (current['order_no'],)).fetchone()
+    if not order or order['store_id'] != current['store_id']:
+        conflict()
+    if current['after_sale_no'] and (order['status'] != 'AFTER_SALE_OPEN' or order['refunded_amount_cents']
+                                     or order['payable_cents'] != current['refund_cents']):
+        conflict()
+    if current['trigger_source'] == 'SYSTEM_LATE_PAYMENT' and order['status'] != 'CANCELED':
+        conflict()
+    return settle_refund(db, current, trade, result)
 
 
 def settle_refund(db, refund, trade, result, attempted=False):
@@ -516,7 +590,7 @@ def receive_refund(data):
 
 @admin.post(ADMIN + "/reconciliation/refunds/{refund_id}/sync")
 def sync_refund(store_id: str, refund_id: str):
-    with merchant.database() as db:
+    with commerce.payment_database() as db:
         db.execute("BEGIN IMMEDIATE")
         refund = db.execute("SELECT * FROM refund_transactions WHERE refund_id=?", (refund_id,)).fetchone()
         if not refund:
@@ -525,8 +599,9 @@ def sync_refund(store_id: str, refund_id: str):
             return dict(refund)
         trade = original_trade(db, refund)
         provider = payment_provider(trade["provider"])
+        db.commit()
         result = payment_call(provider.query_refund, trade["provider_out_trade_no"] or refund["order_no"], refund["idempotency_key"])
-        return settle_refund(db, refund, trade, result)
+        return apply_gateway_refund(db, refund, trade, result, refund['attempt_count'])
 
 
 @admin.post(ADMIN + "/reconciliation/refunds/{refund_id}/execute")

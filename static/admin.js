@@ -43,10 +43,11 @@ function notice(text) {
 }
 
 async function request(path, method = "GET", body) {
+  const multipart = body instanceof FormData;
   const response = await fetch(path, {
     method, cache:"no-store",
-    headers: {"X-Agent-Token":token, "Content-Type":"application/json"},
-    body: JSON.stringify(body)
+    headers: multipart ? {"Authorization":"Bearer " + token} : {"X-Agent-Token":token, "Content-Type":"application/json"},
+    body: multipart ? body : JSON.stringify(body)
   });
   const data = await response.json();
   if (!response.ok) {
@@ -230,7 +231,8 @@ function render() {
       name = group("row",icon,group("",node("strong",r.name),node("span",r.id,"small")));
       a = r.specs["售价"];
       b = r.aliases.join("、") || "—";
-      controls.append(btn("编辑",() => product(r),"plain"));
+      controls.classList.add("product-actions");
+      controls.append(btn("编辑",() => product(r),"plain"),btn("图片与规格",() => variants(r),"plain"));
     } else if (page === "articles") {
       name = group("", node("strong",r.title),node("span",r.id,"small"));
       a = r.text;
@@ -295,6 +297,98 @@ $("editor").onsubmit = async event => {
   }
 };
 const lines = s => s.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
+function skuBody(sku) {
+  const {sku_id,spec_name,spec_attrs,price_cents,stock_qty,status,image_url,is_default,sort_order} = sku;
+  return {sku_id,spec_name,spec_attrs,price_cents,stock_qty,status,image_url,is_default,sort_order};
+}
+
+async function variants(row) {
+  const path = shopApi() + "products/" + encodeURIComponent(row.id);
+  const [{images}, product] = await Promise.all([request(path+"/images"),request(path+"/skus")]);
+  const area = group("variants",node("h3","商品图片 · " + images.length + "/10"));
+  const action = (label, run) => btn(label, async () => {
+    if (area.inert) return;
+    area.inert = true;
+    try {
+      await run();
+      await variants(row);
+      await refresh();
+    } catch (err) {
+      $("editError").textContent = err.message;
+    } finally { area.inert = false; }
+  }, "plain");
+  const ids = images.map(image => image.id);
+  const reorder = (order, primary) => request(path+"/images/reorder","PUT",{image_ids:order,primary_image_id:primary});
+  images.forEach((image,index) => {
+    const photo = node("img");
+    photo.src = image.url;
+    photo.alt = image.is_primary ? "主图" : "详情图 " + index;
+    const line = group("row",photo,node("span",photo.alt,"info"));
+    if (index > 1) line.append(action("上移",() => {
+      const order = ids.slice();
+      [order[index-1],order[index]] = [order[index],order[index-1]];
+      return reorder(order,ids[0]);
+    }));
+    if (index) line.append(action("设为主图",() => reorder(ids,image.id)));
+    line.append(action("删除",() => confirm("确定删除这张图片？") && request(path+"/images/"+image.id,"DELETE")));
+    area.append(line);
+  });
+  if (images.length < 10) {
+    const input = node("input");
+    input.type = "file";
+    input.accept = "image/png,image/jpeg,image/webp";
+    input.setAttribute("aria-label","选择商品图片");
+    area.append(group("row",input,action("上传图片",() => {
+      if (!input.files.length) throw Error("请先选择 PNG、JPEG 或 WebP 图片");
+      const data = new FormData();
+      data.append("file",input.files[0]);
+      return request(path+"/images","POST",data);
+    })));
+  }
+  area.append(node("h3","商品规格 · " + product.skus.length + "/20"));
+  for (const sku of product.skus) {
+    const text = (sku.is_default ? "默认 · " : "") + sku.spec_name;
+    const info = group("info",node("strong",text),node("div","¥" + (sku.price_cents/100).toFixed(2) + " · 库存 " + sku.stock_qty + (sku.status === "ACTIVE" ? "" : " · 已下架"),"small"));
+    const line = group("row",info,btn("编辑",() => editSku(path,images,sku),"plain"));
+    if (product.skus.length > 1) line.append(action("删除",() => confirm("确定删除规格「" + sku.spec_name + "」？") && request(path+"/skus/"+sku.sku_id,"DELETE")));
+    area.append(line);
+  }
+  if (product.skus.length < 20) area.append(btn("＋ 新增规格",() => editSku(path,images),"plain"));
+  area.append(node("p","图片和规格操作即时生效。分类修改后请单独保存。","hint"));
+  modal(row.name,[area,field("商品分类","category",product.category,"text",false)],async values => {
+    const current = await request(path+"/skus");
+    return request(path,"PUT",{name:current.name,status:current.status,category:values.category,
+      stock_qty:current.skus[0].stock_qty,price_cents:current.skus[0].price_cents,skus:current.skus.map(skuBody)});
+  },"保存分类");
+}
+
+function editSku(path,images,sku) {
+  const option = (label,key,entries,value) => {
+    const wrapper = node("label",label), select = node("select");
+    select.name = key;
+    for (const [text,id] of entries) select.add(new Option(text,id,false,id === value));
+    wrapper.append(select);
+    return wrapper;
+  };
+  const pictures = [["跟随商品主图",""],...images.map((image,index) => [index ? "详情图 "+index : "当前主图",image.url])];
+  if (sku?.image_url && !pictures.some(entry => entry[1] === sku.image_url)) pictures.push(["原规格图",sku.image_url]);
+  const attrs = Object.entries(sku?.spec_attrs || {}).map(pair => pair.join("：")).join("\n");
+  modal(sku ? "编辑规格" : "新增规格",[
+    field("规格名称","spec_name",sku?.spec_name), field("属性（每行如 颜色：白，最多两行）","attrs",attrs,"textarea",false),
+    field("售价（分）","price",String(sku?.price_cents ?? 0),"number"), field("可售库存","stock",String(sku?.stock_qty ?? 0),"number"),
+    field("排序序号","sort",String(sku?.sort_order ?? 0),"number"),option("规格图片","image",pictures,sku?.image_url),
+    option("销售状态","status",[["在售","ACTIVE"],["下架","OFF_SHELF"]],sku?.status),
+    option("默认规格","primary",sku?.is_default ? [["是","1"]] : [["否","0"],["是","1"]],sku?.is_default ? "1" : "0")
+  ],values => {
+    const pairs = lines(values.attrs).map(line => line.split(/[：:]/).map(value => value.trim()));
+    if (pairs.length > 2 || pairs.some(pair => pair.length !== 2 || !pair[0] || !pair[1])) throw Error("请检查属性格式");
+    return request(path+"/skus"+(sku ? "/"+sku.sku_id : ""),sku ? "PUT" : "POST",{
+      spec_name:values.spec_name,spec_attrs:Object.fromEntries(pairs),price_cents:Number(values.price),stock_qty:Number(values.stock),
+      status:values.status,image_url:values.image,is_default:values.primary === "1",sort_order:Number(values.sort)
+    });
+  });
+}
+
 function product(r) {
   const specs = Object.entries(r?.specs || {}).filter(([k]) => k !== "售价").map(([k,v])=> k + "：" + v).join("\n");
   modal(r ? "编辑商品 · " + r.id : "新增商品",[

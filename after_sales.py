@@ -201,8 +201,8 @@ def settle_refund(db, result):
     db.execute("UPDATE after_sales SET refunded_at=? WHERE after_sale_no=?", (stamp, number))
     db.execute("""UPDATE orders SET status='REFUNDED',refunded_at=?,refunded_amount_cents=refunded_amount_cents+?,
                   updated_at=? WHERE order_no=?""", (stamp, sale["refund_cents"], stamp, order_no))
-    if sale["type"] == "REFUND_ONLY" and order["pre_after_sale_status"] == "PAID":
-        commerce.restore_inventory(db, order_no, stamp)
+    commerce.restore_inventory(db, order_no, stamp)
+    commerce.sales(db, order_no, -1)
     commerce.audit(db, order_no, "AFTER_SALE_OPEN", "REFUNDED", "SYSTEM", "system", number, stamp)
 
 
