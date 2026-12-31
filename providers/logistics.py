@@ -84,24 +84,47 @@ def merged(remote, local):
     return [events[key] for key in sorted(events, reverse=True)]
 
 
-SEPARATOR = r"[\s.．·\u2010-\u2015−﹘﹣－-]*"
+DASH = r"\u2010-\u2015−﹘﹣－\-"
+SEPARATOR = rf"[\s.．·{DASH}]*"
 MOBILE = re.compile(
-    r"(?P<waybill>(?<![A-Za-z])(?!(?:TEL|MOB|FAX|CALL|CELL|PH|SMS)-?\d)[A-Z]{2,4}-?\d{10,}(?!\d))|"
-    r"(?P<label>(?:运单编号|运单号?|快递单号?|物流单号|单号|快递号|物流号)[为是：:#\s【\[（(「『]*)?"
-    r"(?:(?<!\d)|(?<=\+86))"
+    rf"(?:(?P<country>\+86{SEPARATOR})|(?<!\d))"
     rf"(?P<phone>1{SEPARATOR}[3-9](?:{SEPARATOR}\d){{9}})(?!\d)"
 )
+CLAUSE_BREAK = re.compile(r"[,，。；;！？!?\n\r]|1[3-9]\d\*{4}\d{4}")
+CONTACT = re.compile(
+    r"电话|手机|联系|派件员|快递员|收件人|拨打|致电|备用|客服|座机|热线|"
+    r"(?<![a-z])(?:tel|phone|mobile|mob|call|contact|courier|cell|fax|sms|ph)(?:ab?|b|id|no|wx|sf|yt)?(?![a-z])",
+    re.I | re.ASCII,
+)
+WAYBILL_LABEL = re.compile(r"(?:运单编号|运单号|快递单号?|物流单号|物流编号|单号)[为是：:#\s【\[（(「『]*\Z")
+WAYBILL_BOUNDARY = re.compile(rf"[^A-Za-z0-9\s{DASH}]")
+WAYBILL_SUFFIX = re.compile(rf"[A-Za-z0-9{DASH}]*")
+WAYBILL_SEPARATOR = re.compile(rf"[\s{DASH}]")
 
 
 def mask_tracking_text(text, tracking_no):
+    normalized_full = WAYBILL_SEPARATOR.sub("", tracking_no or "").upper()
+    tracking_digits = re.sub(r"\D", "", normalized_full)
+    previous = 0
+
     def mask(match):
-        if match["waybill"]:
-            return match[0]
+        nonlocal previous
+        # The response path also processes already masked cache entries.
+        left = CLAUSE_BREAK.split(text[previous:match.start()])[-1]
+        previous = match.end()
         digits = re.sub(r"\D", "", match["phone"])
-        # A numeric waybill can also appear as the courier's phone in the same event.
-        if match["label"] and match["phone"] in (tracking_no, tracking_no.replace("-", "")):
-            return match[0]
-        return (match["label"] or "") + digits[:3] + "****" + digits[-4:]
+        if normalized_full and not match["country"] and not CONTACT.search(left):
+            suffix = WAYBILL_SUFFIX.match(text, match.end())[0]
+            full = WAYBILL_SEPARATOR.sub("", match["phone"] + suffix).upper()
+            # Include whole adjacent tokens, even when a prefix is split as "SF - 139...".
+            for part in reversed(WAYBILL_BOUNDARY.split(left)[-1].split()):
+                token = WAYBILL_SEPARATOR.sub("", part).upper()
+                full = token + full
+                if token and len(full) >= len(normalized_full):
+                    break
+            if full == normalized_full or (not suffix and digits == tracking_digits and WAYBILL_LABEL.search(left)):
+                return match[0]
+        return (match["country"] or "") + digits[:3] + "****" + digits[-4:]
 
     return MOBILE.sub(mask, text)
 

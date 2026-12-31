@@ -659,7 +659,7 @@ class PhaseFour(PaymentFixture):
             ("派件员A 138 12 34 5678，电话+8613812345678", "派件员A 138****5678，电话+86138****5678"),
             ("派件员 +86 138 12 34 5678，备用 +86 138-12-34-5678", "派件员 +86 138****5678，备用 +86 138****5678"),
             ("运单SF13976543210、YT-13812345678、JD 13812345678，电话13976543210、138.12.34.5678，单号91381234567801234",
-             "运单SF13976543210、YT-13812345678、JD 138****5678，电话139****3210、138****5678，单号91381234567801234"),
+             "运单SF13976543210、YT-138****5678、JD 138****5678，电话139****3210、138****5678，单号91381234567801234"),
         ]
         numeric = self.shipment(tracking_no="139-7654-3210")
         for field in ("context", "description"):
@@ -668,7 +668,7 @@ class PhaseFour(PaymentFixture):
             self.check_track_text(numeric, field, "运单号：139-7654-3210，单号13976543210，派件员电话13976543210，单号13812345678",
                                   "运单号：139-7654-3210，单号13976543210，派件员电话139****3210，单号138****5678")
             self.check_track_text(numeric, field, "物流单号是：[13976543210]，快递单（13976543210），运单号为，13976543210",
-                                  "物流单号是：[13976543210]，快递单（13976543210），运单号为，139****3210")
+                                  "物流单号是：[13976543210]，快递单（13976543210），运单号为，13976543210")
 
     def test_AC_P4_LOG_02_courier_labels(self):
         sf = self.shipment(tracking_no="SF-13976543210")
@@ -677,10 +677,40 @@ class PhaseFour(PaymentFixture):
             (sf, "派件员A 13812345678", "派件员A 138****5678"),
             (sf, "运单 SF-13976543210，派件员电话 Tel 13812345678", "运单 SF-13976543210，派件员电话 Tel 138****5678"),
             (sf, "派件员A138-12-34-5678", "派件员A138****5678"),
-            (numeric, "运单号13976543210，派件员B 13976543210", "运单号13976543210，派件员B 139****3210"),
-            (numeric, "您的快递单号为【13976543210】，派件员13812345678", "您的快递单号为【13976543210】，派件员138****5678"),
-            (numeric, "运单编号：13976543210，联系13812345678", "运单编号：13976543210，联系138****5678"),
+            (sf, "Hotel：sf 13976543210，Recall：Sf—13976543210", "Hotel：sf 13976543210，Recall：Sf—13976543210"),
+            (sf, "Hotel SF - 13976543210，运单号：S F—13976543210", "Hotel SF - 13976543210，运单号：S F—13976543210"),
+            (numeric, "运单号：NO 13976543210，运单号：AB-13976543210", "运单号：NO 139****3210，运单号：AB-139****3210"),
+            (sf, "XSF-13976543210，SF-13976543210X", "XSF-139****3210，SF-139****3210X"),
+            (numeric, "电话13812345678 运单号13976543210", "电话138****5678 运单号13976543210"),
         ]
+        labels = ("Tel", "PHONE", "mobile", "Mob", "CALL", "Contact", "CourierA", "Cell", "Fax", "SMS", "PH",
+                  "快递员", "收件人", "拨打", "致电", "备用", "客服", "座机", "热线")
+        raw = "；".join(label + " 张三：（SF-13976543210）" for label in labels)
+        cases.append((sf, raw, raw.replace("13976543210", "139****3210")))
+        for label in ("派件员AB", "ID", "NO", "派件员电话ID", "联系手机NO", "派件员AB-", "派件员电话WX",
+                      "派件员电话SF", "派件员电话YT-"):
+            cases.append((sf, label + "13812345678", label + "138****5678"))
+        for number, tracking in ((sf, "SF-13976543210"), (numeric, "13976543210")):
+            cases += [
+                (number, "运单号13976543210，派件员B 13976543210", "运单号13976543210，派件员B 139****3210"),
+                (number, "您的快递单号为【13976543210】，派件员13812345678", "您的快递单号为【13976543210】，派件员138****5678"),
+                (number, "运单编号：13976543210，联系13812345678", "运单编号：13976543210，联系138****5678"),
+                (number, "运单号：13812345678，YT-13976543210，NO13976543210", "运单号：138****5678，YT-139****3210，NO139****3210"),
+                (number, "+8613976543210，运单号：+86-139 7654 3210", "+86139****3210，运单号：+86-139****3210"),
+            ]
+            for label in ("派件员AB", "派件员电话ID", "联系手机NO", "派件员B ", "联系手机", "电话", "电话SF-"):
+                lead = "运单号：" + tracking + "，" + label
+                cases.append((number, lead + "13976543210", lead + "139****3210"))
+            for label in ("运单号：{}", "运单编号：{}", "快递单号：{}", "物流单号：{}", "物流编号：{}", "快递单号为【{}】",
+                          "运单号（{}）", "运单号({})", "运单号[{}]", "运单号「{}」", "快递单号是：『{}』", "物流单号是：[{}]"):
+                lead = label.format(tracking)
+                cases.append((number, lead + "，联系手机13976543210，备用13812345678", lead + "，联系手机139****3210，备用138****5678"))
+            for grouped in ("139-7654-3210", "139 7654 3210", "139‑7654—3210"):
+                lead = "运单号：" + grouped + "，电话"
+                cases.append((number, lead + "13976543210", lead + "139****3210"))
+        for tracking in ("sf-13976543210", "Sf13976543210", "S-13976543210", "ABCDE13976543210"):
+            lead = "运单号：" + tracking + "，手机"
+            cases.append((self.shipment(tracking_no=tracking), lead + "13812345678", lead + "138****5678"))
         for field in ("context", "description"):
             for number, raw, expected in cases:
                 self.check_track_text(number, field, raw, expected)
@@ -700,6 +730,8 @@ class PhaseFour(PaymentFixture):
                 gateway.assert_called_once()
             self.assertIs(self.cache.cache[key][1], cached)
             self.assertEqual(cached, before)
+            self.assertEqual(self.cache.stats, dict(misses=1, hits=1, fallbacks=0))
+            self.assertFalse(self.cache.pending)
             self.assertEqual(order["address_snapshot"], ADDRESS)
             for result in (logistics, order):
                 self.assertEqual(result["logistics_no"], tracking_no)
@@ -708,7 +740,7 @@ class PhaseFour(PaymentFixture):
             self.assertEqual(descriptions, [expected] * 3)
 
     def test_AC_P4_LOG_02_response_mask(self):
-        number = self.shipment()
+        number = self.shipment(tracking_no="YT-13812345678")
         raw = "电话138-12-34-5678，运单YT-13812345678"
         event = dict(time="2099-01-02 03:04:05", description=raw, source="KUAIDI100")
         with patch.object(self.cache, "fetch_tracks", return_value=[event]):
