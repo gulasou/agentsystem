@@ -278,7 +278,7 @@ final class AfterSaleScreens {
                     ? Phase2Tokens.str(refund, "provider_refund_no")
                     : Phase2Tokens.str(refund, "refund_id");
             rc.addView(a.label("款项已按原支付路径退回，可凭下方退款流水号核对到账", 13, Phase2Tokens.DONE_SUB, false));
-            a.pair(rc, "退款路径", "原路退回 · 沙箱通道");
+            a.pair(rc, "退款路径", CashierScreens.refundRoute(refund));
             if (!refNo.isEmpty()) {
                 Phase2Ui.receipt(a, rc, "退款流水号", refNo, "复制退款单号", true);
             }

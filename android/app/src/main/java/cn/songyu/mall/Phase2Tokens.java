@@ -52,7 +52,7 @@ final class Phase2Tokens {
             case "REFUND_ALREADY_PROCESSED": return "退款已处理完成，请勿重复操作";
             case "REFUND_AMOUNT_EXCEEDED": return "退款金额超出订单可退上限";
             case "INVALID_LOGISTICS_INFO": return "请填写 2–40 字快递公司及 6–40 位字母、数字或连字符运单号";
-            case "SANDBOX_DISABLED": return "当前环境未开启沙箱模拟支付";
+            case "SANDBOX_DISABLED": return BuildConfig.DEBUG ? "当前环境未开启沙箱模拟支付" : "当前支付方式不可用";
             case "PAYMENT_AMOUNT_MISMATCH": return "实付金额与订单金额不一致，已记录异常挂账，请联系客服";
             case "PAYMENT_CALLBACK_CONFLICT": return "支付回调记录冲突，请刷新订单确认状态";
             case "PAYMENT_CONFIG_MISSING": return "支付验签服务暂未配置，请稍后再试";

@@ -31,8 +31,13 @@ def signing = ['STORE_FILE', 'STORE_PASSWORD', 'KEY_ALIAS', 'KEY_PASSWORD'].coll
     [(name): setting("MALL_RELEASE_${name}").getOrElse('')]
 }
 def keyFile = signing.STORE_FILE.isBlank() ? null : file(signing.STORE_FILE)
+def requested = gradle.startParameter.taskNames
+def unitTestsOnly = !requested.empty && requested.every {
+    it.tokenize(':').last() in ['test', 'testDebugUnitTest', 'testReleaseUnitTest']
+}
 def verifySigning = tasks.register('verifyReleaseSigning') {
     dependsOn verifyUrl
+    onlyIf { !unitTestsOnly }
     doLast {
         signing.each { name, value ->
             if (value.isBlank()) throw new GradleException("正式签名缺少 MALL_RELEASE_${name}，不能为空。")
@@ -42,7 +47,7 @@ def verifySigning = tasks.register('verifyReleaseSigning') {
             throw new GradleException('正式签名密钥库必须存放在 Git 仓库外。')
     }
 }
-tasks.matching { it.name in ['packageRelease', 'validateSigningRelease', 'signReleaseBundle',
+tasks.matching { it.name in ['preReleaseBuild', 'packageRelease', 'validateSigningRelease', 'signReleaseBundle',
                              'assembleRelease', 'bundleRelease'] }.configureEach { dependsOn verifySigning }
 
 android {

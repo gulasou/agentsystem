@@ -66,8 +66,7 @@ final class CashierScreens {
             boolean sandbox = SANDBOX.equals(id);
             if (sandbox && !BuildConfig.DEBUG) continue;
             if (!sandbox && (option.optBoolean("is_sandbox") || !(WX.equals(id) || ALI.equals(id)))) continue;
-            String label = option.optString("display_name");
-            p.channels.put(id, sandbox ? "沙箱演练支付" : label.matches("[一-龥]{2,10}") ? label : name(id));
+            p.channels.put(id, name(id));
             if (option.optBoolean("recommended") && p.recommended.isEmpty()) p.recommended = id;
         }
         if (!p.channels.containsKey(p.provider)) {
@@ -88,6 +87,13 @@ final class CashierScreens {
         if (WX.equals(provider)) return "微信支付";
         if (ALI.equals(provider)) return "支付宝";
         return BuildConfig.DEBUG && SANDBOX.equals(provider) ? "沙箱演练支付" : "在线支付";
+    }
+
+    static String refundRoute(JSONObject transaction) {
+        String provider = str(transaction, "provider");
+        if (WX.equals(provider) || ALI.equals(provider) || (BuildConfig.DEBUG && SANDBOX.equals(provider)))
+            return "原路退回 · " + name(provider);
+        return "原路退回";
     }
 
     private static long deadline(JSONObject data, String key) {

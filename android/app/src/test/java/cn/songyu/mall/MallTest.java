@@ -395,16 +395,57 @@ public class MallTest {
             click(a.root, "微信支付");
             assertNotEquals(first, a.p2.payRequestId);
             channels.getJSONObject(0).put("enabled", false);
+            channels.getJSONObject(1).put("display_name", "沙箱支付");
             channels.getJSONObject(2).put("enabled", false);
             CashierScreens.channels(a.p2, channels);
             a.render();
             assertEquals("ALIPAY", a.p2.provider);
             assertFalse(Phase2TestSupport.containsText(a.root, "沙箱"));
+            assertEquals(BuildConfig.DEBUG, Phase2Tokens.errorMessage("SANDBOX_DISABLED", "").contains("沙箱"));
             assertEquals(PaymentChannelLauncher.Result.NO_APP, PaymentChannelLauncher.launchApp(a, "ALIPAY",
                     json("scheme_url", "alipays://platformapi/startapp?url=x%2By")));
             assertEquals(PaymentChannelLauncher.Result.FAILED, PaymentChannelLauncher.launchApp(a, "WECHAT_PAY",
                     json("scheme_url", "https://example.org")));
         }
+    }
+
+    @Test public void acP4App02_refundRoutes() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            for (String[] route : new String[][]{
+                    {"ALIPAY", "原路退回 · 支付宝"}, {"WECHAT_PAY", "原路退回 · 微信支付"},
+                    {null, "原路退回"}, {"", "原路退回"}, {"OTHER", "原路退回"},
+                    {"SANDBOX", BuildConfig.DEBUG ? "原路退回 · 沙箱演练支付" : "原路退回"}}) {
+                JSONObject refund = json("refund_id", "RF001", "refund_cents", 8900).put("provider", route[0]);
+                a.p2.afterSale = json("after_sale_no", "AS001", "order_no", "SY001", "type", "REFUND_ONLY",
+                        "status", "REFUNDED", "refund_cents", 8900, "refund", refund);
+                a.show(AfterSaleScreens.AFTER_SALE_DETAIL);
+                assertRefundRoute(a, route[1]);
+
+                a.order = Phase2TestSupport.sampleOrder("SY002", "CANCELED").put("late_payment",
+                        json("status", "LATE_PAID_REFUNDED", "paid_cents", 8900).put("provider", route[0]));
+                a.show(ORDER);
+                assertRefundRoute(a, route[1]);
+
+                a.order = Phase2TestSupport.sampleOrder("SY003", "PAID").put("duplicate_payment",
+                        json("status", "DUPLICATE_PAID_REFUNDED", "paid_cents", 8900, "refund_id", "RF003")
+                                .put("provider", route[0]));
+                a.show(ORDER);
+                assertRefundRoute(a, route[1]);
+
+                a.p2.payOrderNo = "SY003";
+                a.p2.payOutcome = "SUCCEEDED";
+                a.p2.payResult = json("provider", "WECHAT_PAY", "order_status", "PAID",
+                        "duplicate_payment", a.order.getJSONObject("duplicate_payment"));
+                a.show(CashierScreens.PAY_RESULT);
+                assertRefundRoute(a, route[1]);
+            }
+        }
+    }
+
+    private static void assertRefundRoute(MainActivity a, String expected) {
+        assertEquals(expected.contains("沙箱"), Phase2TestSupport.containsText(a.root, "沙箱"));
+        assertNotNull(a.screen + " " + expected, find(a.root, expected));
     }
 
     @Test public void acP4App03_realPaymentIntentsAndResume() throws Exception {

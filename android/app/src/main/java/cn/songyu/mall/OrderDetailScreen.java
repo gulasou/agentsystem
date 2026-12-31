@@ -67,6 +67,7 @@ final class OrderDetailScreen {
         TextView description = activity.label(text, 12, refunded ? Phase2Tokens.DONE_SUB : 0xff6b4a1a, false);
         description.setLineSpacing(0, 1.45f);
         card.addView(description);
+        if (refunded) activity.pair(card, "退款路径", CashierScreens.refundRoute(duplicate));
         String number = Phase2Tokens.str(duplicate, refunded ? "provider_refund_no" : "provider_trade_no");
         if (number.isEmpty()) number = Phase2Tokens.str(duplicate, refunded ? "refund_id" : "txn_id");
         Phase2Ui.receipt(activity, card, refunded ? "退款流水号" : "重复扣款号", number,
@@ -165,6 +166,7 @@ final class OrderDetailScreen {
             lateCard.addView(a.label("订单超时取消后收到迟到支付 " + MainActivity.money(lpCents)
                     + (refunded ? "，原路退款已完成，资金已退回原支付渠道。" : "，系统已记录并安排原路退回，请勿重复下单扣款"),
                     13, refunded ? Phase2Tokens.DONE_SUB : Phase2Tokens.HOLD_SUB, false));
+            if (refunded) a.pair(lateCard, "退款路径", CashierScreens.refundRoute(order.optJSONObject("late_payment")));
         }
         if ("SHIPPED".equals(state) || "COMPLETED".equals(state)) {
             LinearLayout logCard = a.card();
