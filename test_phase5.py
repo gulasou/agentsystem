@@ -44,6 +44,13 @@ class PhaseFive(gateway.PhaseFour):
     def sku(self, **changes):
         return self.api(PRODUCT + '/skus', SKU | changes, self.admin, expected=201)['sku']['sku_id']
 
+    def sku_snapshot(self):
+        snapshot = self.api(PRODUCT + '/skus', token=self.admin)
+        fields = 'sku_id spec_name spec_attrs price_cents stock_qty status image_url is_default sort_order version'.split()
+        skus = [{key: row[key] for key in fields} for row in snapshot['skus']]
+        return dict(name=snapshot['name'], status=snapshot['status'], category='旧分类',
+                    price_cents=skus[0]['price_cents'], stock_qty=skus[0]['stock_qty'], skus=skus)
+
     def version(self):
         return int(self.query("SELECT value FROM store_meta WHERE key='index_version'")[0]['value'])
 
@@ -108,7 +115,7 @@ class PhaseFive(gateway.PhaseFour):
         path = self.media / 'default' / url.split('/')[-1]
         delete = PRODUCT + '/images/' + image['id']
         for refs in (dict(primary_image_url=url), dict(primary_image_url='/static/P-02.svg', gallery_urls=[url]),
-                     dict(gallery_urls=[], skus=[SKU | dict(image_url=url, status='OFF_SHELF')])):
+                     dict(gallery_urls=[], skus=[SKU, SKU | dict(image_url=url, status='OFF_SHELF')])):
             self.product('P-02', **refs)
             self.api(delete, token=self.admin, method='DELETE', expected=409, code='IMAGE_IN_USE')
             self.assertEqual(self.api(DETAIL)['images'], [image])
@@ -167,10 +174,34 @@ class PhaseFive(gateway.PhaseFour):
         self.api(path, SKU, self.admin, expected=422, code='SKU_LIMIT_EXCEEDED')
 
     def test_AC_P5_SKU_02_last_active(self):
-        self.sku(status='OFF_SHELF')
+        self.sku(status='OFF_SHELF', sort_order=1)
+        body = self.sku_snapshot()
+        before = self.api(DETAIL)
         self.api(PRODUCT + '/skus/' + DEFAULT, token=self.admin, method='DELETE',
                  expected=409, code='CANNOT_DELETE_LAST_SKU')
-        self.assertEqual(self.api(DETAIL)['default_sku_id'], DEFAULT)
+        self.api(PRODUCT, body | dict(skus=body['skus'][1:]), self.admin, 'PUT', 409, 'CANNOT_DELETE_LAST_SKU')
+        self.assertEqual(self.api(DETAIL), before)
+        self.assertEqual((before['default_sku_id'], before['skus_count']), (DEFAULT, 1))
+        self.assertEqual(self.query('SELECT retired,status,is_default FROM product_skus WHERE sku_id=?', (DEFAULT,)),
+                         [dict(retired=0, status='ACTIVE', is_default=1)])
+        order = self.api(ORDERS, self.cart(item()), self.a, expected=201)
+        self.assertEqual(order['items'][0]['sku_id'], DEFAULT)
+
+    def test_AC_P5_SKU_02_bulk_off_shelf(self):
+        self.sku(status='OFF_SHELF', sort_order=1)
+        body = self.sku_snapshot()
+        body['skus'][0]['status'] = 'OFF_SHELF'
+        self.api(PRODUCT, body, self.admin, 'PUT')
+        self.assertEqual(self.query('SELECT retired,status FROM product_skus WHERE sku_id=?', (DEFAULT,)),
+                         [dict(retired=0, status='OFF_SHELF')])
+
+    def test_AC_P5_SKU_02_bulk_successor(self):
+        self.sku(status='OFF_SHELF', sort_order=1)
+        active = self.sku(sort_order=2)
+        body = self.sku_snapshot()
+        body['skus'].pop(0)
+        self.api(PRODUCT, body, self.admin, 'PUT')
+        self.assertEqual(self.api(DETAIL)['default_sku_id'], active)
 
     def test_AC_P5_SKU_02_successor(self):
         self.sku(status='OFF_SHELF', sort_order=1)
@@ -189,7 +220,8 @@ class PhaseFive(gateway.PhaseFour):
             active = self.sku()
             off = SKU | dict(status='OFF_SHELF', is_default=True)
             if bulk:
-                self.product(skus=[off | dict(sku_id=current), SKU | dict(sku_id=active)])
+                version = self.api(DETAIL)['skus'][0]['version']
+                self.product(skus=[off | dict(sku_id=current, version=version), SKU | dict(sku_id=active)])
             else:
                 self.api(PRODUCT + '/skus/' + current, off, self.admin, 'PUT')
             self.assertEqual(self.api(DETAIL)['default_sku_id'], active)
@@ -197,11 +229,52 @@ class PhaseFive(gateway.PhaseFour):
             self.assertEqual(order['items'][0]['sku_id'], active)
             current = active
 
+    def check_sold_snapshot(self, variant):
+        sku = self.sku(stock_qty=1)
+        body = self.sku_snapshot()
+        default, target = body['skus']
+        self.assertEqual((target['sku_id'], target['stock_qty'], target['version']), (sku, 1, 1))
+        line = item(price=1200) | dict(sku_id=sku)
+        self.api(ORDERS, self.cart(line), self.a, expected=201)
+        sql = 'SELECT stock_qty,version FROM product_skus WHERE sku_id=?'
+        self.assertEqual(self.query(sql, (sku,)), [dict(stock_qty=0, version=2)])
+        if variant in ('missing', 'missing_all'):
+            target.pop('version')
+            if variant == 'missing_all':
+                default.pop('version')
+        elif variant == 'null':
+            target['version'] = None
+        self.api(PRODUCT, body, self.admin, 'PUT', 409, 'SKU_VERSION_CONFLICT')
+        self.assertEqual(self.query(sql, (sku,)), [dict(stock_qty=0, version=2)])
+        self.api(ORDERS, self.cart(line), self.a, expected=409, code='INSUFFICIENT_STOCK')
+        self.assertEqual(self.query('SELECT sum(qty) n FROM order_items WHERE sku_id=?', (sku,)), [dict(n=1)])
+
+    def test_AC_P5_SKU_03_missing_version(self):
+        self.check_sold_snapshot('missing')
+
+    def test_AC_P5_SKU_03_missing_all_versions(self):
+        self.check_sold_snapshot('missing_all')
+
+    def test_AC_P5_SKU_03_null_version(self):
+        self.check_sold_snapshot('null')
+
+    def test_AC_P5_SKU_03_stale_version(self):
+        self.check_sold_snapshot('stale')
+
+    def test_AC_P5_SKU_03_stock_update(self):
+        body = self.sku_snapshot()
+        target = body['skus'][0]
+        target['stock_qty'] += 1
+        self.api(PRODUCT, body, self.admin, 'PUT')
+        self.assertEqual(self.stock(), target['stock_qty'])
+        self.api(PRODUCT, body, self.admin, 'PUT', 409, 'SKU_VERSION_CONFLICT')
+        target.pop('version')
+        self.api(PRODUCT, body, self.admin, 'PUT')
+
     def test_AC_P5_SKU_03_category(self):
         sku = self.sku(stock_qty=1)
-        snapshot = self.api(PRODUCT + '/skus', token=self.admin)
-        fields = 'sku_id spec_name spec_attrs price_cents stock_qty status image_url is_default sort_order version'.split()
-        skus = [{key: row[key] for key in fields} for row in snapshot['skus']]
+        body = self.sku_snapshot()
+        skus = body['skus']
         line = item(price=1200) | dict(sku_id=sku)
         self.api(ORDERS, self.cart(line), self.a, expected=201)
         before = self.api(DETAIL)
@@ -215,9 +288,10 @@ class PhaseFive(gateway.PhaseFour):
                          (before['skus'], before['stock_qty'], before['version']))
         self.api(ORDERS, self.cart(line), self.a, expected=409, code='INSUFFICIENT_STOCK')
         self.assertEqual(self.query('SELECT sum(qty) n FROM order_items WHERE sku_id=?', (sku,)), [dict(n=1)])
-        body = dict(name=snapshot['name'], status=snapshot['status'], category='旧分类',
-                    price_cents=skus[0]['price_cents'], stock_qty=skus[0]['stock_qty'], skus=skus)
         self.api(PRODUCT, body, self.admin, 'PUT', 409, 'SKU_VERSION_CONFLICT')
+        for invalid in ('2', True):
+            skus[1]['version'] = invalid
+            self.api(PRODUCT, body, self.admin, 'PUT', 422, 'VALIDATION_ERROR')
         self.assertEqual(self.api(DETAIL), after)
         skus[1].update(stock_qty=0, version=after['skus'][1]['version'])
         self.api(PRODUCT, body, self.admin, 'PUT')

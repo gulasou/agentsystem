@@ -142,13 +142,23 @@ def replace_skus(db, code, items):
     keep = [item.sku_id for item in items if item.sku_id is not None]
     if not items or len(set(keep)) != len(keep) or sum(item.is_default for item in items) > 1:
         fail(422, 'SKU_UNAVAILABLE', '请检查商品规格与默认项')
-    versions = {row['sku_id']: row['version'] for row in skus(db, code)}
+    current = {row['sku_id']: row for row in skus(db, code)}
     for item in items:
-        if item.sku_id is not None and item.version is not None and versions.get(item.sku_id) != item.version:
+        if item.sku_id is None:
+            continue
+        row = current.get(item.sku_id)
+        if item.version is not None:
+            conflict = not row or item.version != row['version']
+        else:
+            conflict = row is not None and item.stock_qty != row['stock_qty']
+        if conflict:
             fail(409, 'SKU_VERSION_CONFLICT', '规格或库存已变化，请刷新后重试', sku_id=item.sku_id)
-    for sku_id in versions:
-        if sku_id not in keep:
-            retire(db, sku_id)
+    retired_ids = current.keys() - keep
+    if (any(current[sku_id]['status'] == 'ACTIVE' for sku_id in retired_ids)
+            and not any(item.status == 'ACTIVE' for item in items)):
+        fail(409, 'CANNOT_DELETE_LAST_SKU', '商品至少保留 1 个在售规格')
+    for sku_id in retired_ids:
+        retire(db, sku_id)
     for item in items:
         save_sku(db, code, item, item.sku_id)
     ensure_default(db, code)
