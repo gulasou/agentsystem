@@ -102,6 +102,25 @@ class PhaseFive(gateway.PhaseFour):
         self.assertFalse((self.media / 'default' / second['url'].split('/')[-1]).exists())
         self.assertEqual(self.api(STORE + '/products/P-02')['primary_image_url'], '/static/P-02.svg')
 
+    def test_AC_P5_IMG_02_shared(self):
+        image = self.upload()
+        url = image['url']
+        path = self.media / 'default' / url.split('/')[-1]
+        delete = PRODUCT + '/images/' + image['id']
+        for refs in (dict(primary_image_url=url), dict(primary_image_url='/static/P-02.svg', gallery_urls=[url]),
+                     dict(gallery_urls=[], skus=[SKU | dict(image_url=url, status='OFF_SHELF')])):
+            self.product('P-02', **refs)
+            self.api(delete, token=self.admin, method='DELETE', expected=409, code='IMAGE_IN_USE')
+            self.assertEqual(self.api(DETAIL)['images'], [image])
+            with urlopen(self.base + url, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), path.read_bytes())
+        self.product('P-02', skus=[SKU])
+        self.api(delete, token=self.admin, method='DELETE')
+        self.assertEqual(self.api(DETAIL)['images'], [])
+        self.api(url, expected=404)
+        self.assertFalse(path.exists())
+
     def test_AC_P5_IMG_03(self):
         for kind in ('PNG', 'JPEG', 'WEBP'):
             image = self.upload(kind)
@@ -147,6 +166,72 @@ class PhaseFive(gateway.PhaseFour):
             self.sku()
         self.api(path, SKU, self.admin, expected=422, code='SKU_LIMIT_EXCEEDED')
 
+    def test_AC_P5_SKU_02_last_active(self):
+        self.sku(status='OFF_SHELF')
+        self.api(PRODUCT + '/skus/' + DEFAULT, token=self.admin, method='DELETE',
+                 expected=409, code='CANNOT_DELETE_LAST_SKU')
+        self.assertEqual(self.api(DETAIL)['default_sku_id'], DEFAULT)
+
+    def test_AC_P5_SKU_02_successor(self):
+        self.sku(status='OFF_SHELF', sort_order=1)
+        active = self.sku(sort_order=2)
+        version = self.version()
+        self.api(PRODUCT + '/skus/' + DEFAULT, token=self.admin, method='DELETE')
+        data = self.api(DETAIL)
+        self.assertEqual((data['default_sku_id'], data['price_cents'], data['stock_qty'], self.version()),
+                         (active, 1200, 5, version + 1))
+        order = self.api(ORDERS, self.cart(item(price=1200)), self.a, expected=201)
+        self.assertEqual(order['items'][0]['sku_id'], active)
+
+    def test_AC_P5_SKU_02_off_shelf(self):
+        current = DEFAULT
+        for bulk in (False, True):
+            active = self.sku()
+            off = SKU | dict(status='OFF_SHELF', is_default=True)
+            if bulk:
+                self.product(skus=[off | dict(sku_id=current), SKU | dict(sku_id=active)])
+            else:
+                self.api(PRODUCT + '/skus/' + current, off, self.admin, 'PUT')
+            self.assertEqual(self.api(DETAIL)['default_sku_id'], active)
+            order = self.api(ORDERS, self.cart(item(price=1200)), self.a, expected=201)
+            self.assertEqual(order['items'][0]['sku_id'], active)
+            current = active
+
+    def test_AC_P5_SKU_03_category(self):
+        sku = self.sku(stock_qty=1)
+        snapshot = self.api(PRODUCT + '/skus', token=self.admin)
+        fields = 'sku_id spec_name spec_attrs price_cents stock_qty status image_url is_default sort_order version'.split()
+        skus = [{key: row[key] for key in fields} for row in snapshot['skus']]
+        line = item(price=1200) | dict(sku_id=sku)
+        self.api(ORDERS, self.cart(line), self.a, expected=201)
+        before = self.api(DETAIL)
+        self.assertEqual((before['skus'][1]['stock_qty'], before['skus'][1]['version']), (0, skus[1]['version'] + 1))
+        version = self.version()
+        path = PRODUCT + '/category'
+        self.api(path, dict(category=' 茶具 '), self.admin, 'PUT')
+        after = self.api(DETAIL)
+        self.assertEqual((after['category'], self.version()), ('茶具', version + 1))
+        self.assertEqual((after['skus'], after['stock_qty'], after['version']),
+                         (before['skus'], before['stock_qty'], before['version']))
+        self.api(ORDERS, self.cart(line), self.a, expected=409, code='INSUFFICIENT_STOCK')
+        self.assertEqual(self.query('SELECT sum(qty) n FROM order_items WHERE sku_id=?', (sku,)), [dict(n=1)])
+        body = dict(name=snapshot['name'], status=snapshot['status'], category='旧分类',
+                    price_cents=skus[0]['price_cents'], stock_qty=skus[0]['stock_qty'], skus=skus)
+        self.api(PRODUCT, body, self.admin, 'PUT', 409, 'SKU_VERSION_CONFLICT')
+        self.assertEqual(self.api(DETAIL), after)
+        skus[1].update(stock_qty=0, version=after['skus'][1]['version'])
+        self.api(PRODUCT, body, self.admin, 'PUT')
+        self.assertEqual(self.api(DETAIL)['skus'][1]['version'], skus[1]['version'] + 1)
+
+    def test_AC_P5_CAT_01_update(self):
+        path = PRODUCT + '/category'
+        self.api(path, dict(category='  '), method='PUT', headers={'X-Agent-Token':self.admin})
+        self.assertEqual(self.api(DETAIL)['category'], '其他')
+        self.api(path, dict(category='分类'), method='PUT', expected=401)
+        self.api(path, dict(category='分类'), self.branch, 'PUT', 403)
+        for body in ({}, dict(category='a\n'), dict(category='a'*31), dict(category='', stock_qty=1)):
+            self.api(path, body, self.admin, 'PUT', 422)
+
     def test_AC_P5_SKU_03(self):
         sku = self.sku(stock_qty=1, image_url='/sku.png')
         address = self.address()
@@ -191,6 +276,7 @@ class PhaseFive(gateway.PhaseFour):
     def test_AC_P5_SKU_04(self):
         sku = self.sku(price_cents=4450)
         for mode in ('cancel', 'timeout', 'refund', 'return'):
+            version = self.api(DETAIL)['skus'][1]['version']
             cart = self.cart(item(price=4450, qty=2) | dict(sku_id=sku))
             number = self.api(ORDERS, cart, self.a, expected=201)['order_no']
             self.assertEqual(self.stock(), 53)
@@ -213,6 +299,7 @@ class PhaseFive(gateway.PhaseFour):
             product = self.api(DETAIL)
             self.assertEqual((product['stock_qty'], product['sold_count']), (55, 0))
             self.assertEqual([row['stock_qty'] for row in product['skus']], [50, 5])
+            self.assertEqual(product['skus'][1]['version'], version + 2)
 
     def test_AC_P5_CAT_01(self):
         for index, price in enumerate([100, 300, 200], 1):
@@ -496,8 +583,10 @@ class PhaseFive(gateway.PhaseFour):
 
     def test_AC_P5_OPS_01_preflight(self):
         args = ['preflight_check','--env','production','--json']
+        repo = self.root / 'repo'
+        (repo / '.git').mkdir(parents=True)
         with patch.dict(os.environ, self.production_config()):
-            for key, bad in [('RAG_MEDIA_DIR', str(gateway.ROOT)), ('RAG_MEDIA_DIR', ''), ('RAG_MEDIA_MAX_BYTES','65535'),
+            for key, bad in [('RAG_MEDIA_DIR', str(repo)), ('RAG_MEDIA_DIR', ''), ('RAG_MEDIA_MAX_BYTES','65535'),
                              ('RAG_MEDIA_MAX_BYTES','10485761'), ('RAG_PAYMENT_SYNC_MAX_INTENTS','11'),
                              ('RAG_PAYMENT_SYNC_MAX_INTENTS','0')]:
                 with patch.dict(os.environ, {key:bad}):

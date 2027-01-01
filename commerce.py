@@ -33,6 +33,14 @@ def category_name(value):
     return value.strip() or '其他'
 
 
+Category = Annotated[str, Field(max_length=30), BeforeValidator(category_name)]
+
+
+class ProductCategory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category: Category
+
+
 class Product(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: merchant.Short
@@ -43,7 +51,7 @@ class Product(BaseModel):
     unit_spec: str = Field("", max_length=200)
     primary_image_url: Image = ""
     gallery_urls: list[Image] = Field(default_factory=list, max_length=9)
-    category: Annotated[str, Field(max_length=30), BeforeValidator(category_name)] = '其他'
+    category: Category = '其他'
     skus: list[catalog.ProductSku] | None = None
 
 
@@ -99,6 +107,15 @@ def product(store_id: str, code: str):
         if not row:
             raise HTTPException(404, "商品不存在")
         return product_data(db, row) | dict(skus=catalog.skus(db, code, True), images=media.images(db, code))
+
+
+def put_category(store_id: str, code: str, body: ProductCategory):
+    with merchant.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("UPDATE products SET category=?,updated_at=? WHERE code=?",
+                          (body.category, now(), code)).rowcount:
+            raise HTTPException(404, "商品不存在")
+        return body
 
 
 def put_product(store_id: str, code: str, body: Product):

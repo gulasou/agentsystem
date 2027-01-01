@@ -657,6 +657,7 @@ admin.get("/stores/{store_id}/orders")(commerce.merchant_orders)
 admin.get("/stores/{store_id}/orders/{order_no}")(commerce.merchant_order)
 admin.post("/stores/{store_id}/orders/{order_no}/ship")(commerce.ship)
 admin.put("/stores/{store_id}/products/{code}")(commerce.put_product)
+admin.put("/stores/{store_id}/products/{code}/category")(commerce.put_category)
 admin.put("/stores/{store_id}/orders/{order_no}/logistics")(commerce.update_logistics)
 
 

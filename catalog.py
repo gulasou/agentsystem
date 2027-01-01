@@ -46,6 +46,7 @@ class Sku(BaseModel):
 
 class ProductSku(Sku):
     sku_id: str | None = None
+    version: int | None = None
 
 
 def require_product(db, code):
@@ -124,17 +125,33 @@ def save_sku(db, code, body, sku_id=None):
     return sku_id
 
 
+def ensure_default(db, code):
+    first = db.execute("""SELECT sku_id,is_default FROM product_skus WHERE product_code=? AND retired=0
+                          ORDER BY status='ACTIVE' DESC,is_default DESC,sort_order,sku_id LIMIT 1""", (code,)).fetchone()
+    if not first['is_default']:
+        stamp = now()
+        db.execute("""UPDATE product_skus SET is_default=0,version=version+1,updated_at=?
+                      WHERE product_code=? AND is_default=1""", (stamp, code))
+        db.execute('UPDATE product_skus SET is_default=1,version=version+1,updated_at=? WHERE sku_id=?',
+                   (stamp, first['sku_id']))
+
+
 def replace_skus(db, code, items):
     if len(items) > 20:
         fail(422, 'SKU_LIMIT_EXCEEDED', '每件商品最多 20 个规格')
     keep = [item.sku_id for item in items if item.sku_id is not None]
     if not items or len(set(keep)) != len(keep) or sum(item.is_default for item in items) > 1:
         fail(422, 'SKU_UNAVAILABLE', '请检查商品规格与默认项')
-    for row in skus(db, code):
-        if row['sku_id'] not in keep:
-            retire(db, row['sku_id'])
+    versions = {row['sku_id']: row['version'] for row in skus(db, code)}
+    for item in items:
+        if item.sku_id is not None and item.version is not None and versions.get(item.sku_id) != item.version:
+            fail(409, 'SKU_VERSION_CONFLICT', '规格或库存已变化，请刷新后重试', sku_id=item.sku_id)
+    for sku_id in versions:
+        if sku_id not in keep:
+            retire(db, sku_id)
     for item in items:
         save_sku(db, code, item, item.sku_id)
+    ensure_default(db, code)
 
 
 def retire(db, sku_id):
@@ -156,6 +173,7 @@ def change_sku(code, body, sku_id=None):
         old = db.execute('SELECT * FROM product_skus WHERE sku_id=? AND product_code=?', (sku_id, code)).fetchone()
         previous = sku_data(old) if old else {}
         sku_id = save_sku(db, code, body, sku_id)
+        ensure_default(db, code)
         current = sku_data(db.execute('SELECT * FROM product_skus WHERE sku_id=?', (sku_id,)).fetchone())
         aggregate(db, code, any(previous.get(key) != current[key] for key in Sku.model_fields if key != 'stock_qty'))
         return dict(sku=current)
@@ -175,15 +193,17 @@ def edit_sku(store_id: str, code: str, sku_id: str, body: Sku):
 def delete_sku(store_id: str, code: str, sku_id: str):
     with merchant.database() as db:
         db.execute('BEGIN IMMEDIATE')
-        rows = skus(db, code)
-        others = [row for row in rows if row['sku_id'] != sku_id]
-        if len(rows) == len(others):
+        target = db.execute('SELECT status FROM product_skus WHERE product_code=? AND sku_id=? AND retired=0',
+                            (code, sku_id)).fetchone()
+        if not target:
             raise HTTPException(404, '规格不存在')
-        if not others:
+        other = db.execute("""SELECT status FROM product_skus WHERE product_code=? AND retired=0 AND sku_id<>?
+                              ORDER BY status='ACTIVE' DESC,sort_order,sku_id LIMIT 1""", (code, sku_id)).fetchone()
+        if target['status'] == 'ACTIVE' and (not other or other['status'] != 'ACTIVE'):
+            fail(409, 'CANNOT_DELETE_LAST_SKU', '商品至少保留 1 个在售规格')
+        if not other:
             fail(409, 'CANNOT_DELETE_LAST_SKU', '至少保留一个规格')
         retire(db, sku_id)
-        if not default_id(db, code):
-            db.execute('UPDATE product_skus SET is_default=1,version=version+1,updated_at=? WHERE sku_id=?',
-                       (now(), others[0]['sku_id']))
+        ensure_default(db, code)
         aggregate(db, code)
         return dict(skus=skus(db, code))

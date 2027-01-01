@@ -211,12 +211,15 @@ def delete_image(store_id: str, code: str, image_id: str):
         row = db.execute('SELECT * FROM product_images WHERE id=? AND product_code=?', (image_id, code)).fetchone()
         if not row:
             raise HTTPException(404, '图片不存在')
+        if db.execute('''SELECT 1 FROM products WHERE code<>? AND (primary_image_url=? OR EXISTS
+                         (SELECT 1 FROM json_each(gallery_urls_json) WHERE value=?))
+                         UNION ALL SELECT 1 FROM product_skus WHERE product_code<>? AND retired=0 AND image_url=?
+                         LIMIT 1''', (code, row['url'], row['url'], code, row['url'])).fetchone():
+            fail(409, 'IMAGE_IN_USE', '其他商品或规格仍在使用这张图片，请先解除引用再删除')
         path = location(store_id, row['file_name'])
         db.execute('DELETE FROM product_images WHERE id=?', (image_id,))
-        db.execute("UPDATE product_skus SET image_url='',updated_at=?,version=version+1 WHERE image_url=?", (now(), row['url']))
+        db.execute("""UPDATE product_skus SET image_url='',updated_at=?,version=version+1
+                      WHERE product_code=? AND image_url=?""", (now(), code, row['url']))
         result = refresh(db, code)
-        used = db.execute('''SELECT 1 FROM products WHERE primary_image_url=? OR EXISTS
-                             (SELECT 1 FROM json_each(gallery_urls_json) WHERE value=?)''', (row['url'], row['url'])).fetchone()
-    if not used:
-        path.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
     return result

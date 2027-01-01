@@ -297,11 +297,6 @@ $("editor").onsubmit = async event => {
   }
 };
 const lines = s => s.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
-function skuBody(sku) {
-  const {sku_id,spec_name,spec_attrs,price_cents,stock_qty,status,image_url,is_default,sort_order} = sku;
-  return {sku_id,spec_name,spec_attrs,price_cents,stock_qty,status,image_url,is_default,sort_order};
-}
-
 async function variants(row) {
   const path = shopApi() + "products/" + encodeURIComponent(row.id);
   const [{images}, product] = await Promise.all([request(path+"/images"),request(path+"/skus")]);
@@ -356,9 +351,7 @@ async function variants(row) {
   if (product.skus.length < 20) area.append(btn("＋ 新增规格",() => editSku(path,images),"plain"));
   area.append(node("p","图片和规格操作即时生效。分类修改后请单独保存。","hint"));
   modal(row.name,[area,field("商品分类","category",product.category,"text",false)],async values => {
-    const current = await request(path+"/skus");
-    return request(path,"PUT",{name:current.name,status:current.status,category:values.category,
-      stock_qty:current.skus[0].stock_qty,price_cents:current.skus[0].price_cents,skus:current.skus.map(skuBody)});
+    return request(path+"/category","PUT",{category:values.category});
   },"保存分类");
 }
 
