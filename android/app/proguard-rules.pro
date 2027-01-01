@@ -1,5 +1,5 @@
 -keep class cn.songyu.mall.BuildConfig { *; }
--keep class cn.songyu.mall.Phase2State { *; }
+-keep class cn.songyu.mall.Phase2State
 -keepattributes SourceFile,LineNumberTable
 -keep class cn.songyu.mall.MainActivity { public <init>(); }
 -assumenosideeffects class android.util.Log {

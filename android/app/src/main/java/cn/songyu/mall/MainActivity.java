@@ -204,6 +204,7 @@ public class MainActivity extends Activity {
                     if (failure.status == 401 && path.equals(CUSTOMER + "/logout")) { logout(); return; }
                     if (failure.status == 401 && user != null && !path.startsWith("/tickets/")
                             && !path.startsWith("/chat/updates")) {
+                        if (path.equals(source.shop + "/cart/merge")) failed.accept(failure);
                         String target = screen.equals(EDIT) ? ADDR : screen.equals(ORDER) ? "" : screen;
                         boolean picking = choosing;
                         clearSession();
@@ -246,9 +247,12 @@ public class MainActivity extends Activity {
         request("/mall", null, data -> {
             if (id != queryId) return;
             name = data.optString("name");
-            if (user == null) cart.migrate(data.optJSONArray("products"));
-            if (user != null) cart.sync(() -> catalog(1));
-            else catalog(1);
+            JSONArray catalog = data.optJSONArray("products");
+            if (user != null) cart.sync(catalog, () -> catalog(1));
+            else {
+                cart.migrate(catalog);
+                catalog(1);
+            }
         }, e -> {
             if (id != queryId) return;
             offline = true;
@@ -1271,6 +1275,20 @@ public class MainActivity extends Activity {
         page.addView(button("去逛逛", true, () -> go(0)));
     }
 
+    void requestProduct(String code, Consumer<JSONObject> done, Consumer<Api.Failure> failed) {
+        request(api.shop + "/products/" + android.net.Uri.encode(code), null, data -> {
+            // A missing field on a detail response must not look like an unfetched list item.
+            if (!data.has("skus")) put(data, "skus", JSONObject.NULL);
+            done.accept(data);
+        }, failed);
+    }
+
+    boolean unavailableSpecs(JSONObject p) {
+        if (!p.has("skus") || p.optJSONArray("skus") != null) return false;
+        toast("商品规格暂不可用，请稍后再试");
+        return true;
+    }
+
     void openProduct(String code, boolean choose) {
         detail = code;
         chosen = null;
@@ -1278,7 +1296,7 @@ public class MainActivity extends Activity {
         if (!choose) show(PRODUCT);
         if (offline) return;
         int current = ++navigation;
-        request(api.shop + "/products/" + android.net.Uri.encode(code), null, data -> {
+        requestProduct(code, data -> {
             if (current != navigation) return;
             products.put(code, data);
             if (choose) showSheet(data);
@@ -1291,6 +1309,7 @@ public class MainActivity extends Activity {
     }
 
     void showSheet(JSONObject p) {
+        if (unavailableSpecs(p)) return;
         if (p.optJSONArray("skus") == null) { openProduct(p.optString("code"), true); return; }
         if (p.optJSONArray("skus").length() == 0) { toast("当前规格已售罄"); return; }
         sheet = new SkuSheet(this, p);

@@ -154,7 +154,7 @@ final class CashierScreens {
             LinearLayout col = a.box(false, 0), title = a.box(true, 0);
             title.addView(a.label(p.channels.get(id), 14, INK, true));
             a.gap(title, 6);
-            if (SANDBOX.equals(id)) title.addView(Phase2Ui.sandboxBadge(a, "仅非生产"));
+            if (BuildConfig.DEBUG && SANDBOX.equals(id)) title.addView(Phase2Ui.sandboxBadge(a, "仅非生产"));
             else if (p.recommended.equals(id)) {
                 TextView badge = Phase2Ui.badge(a, "推荐", LIGHT, PAID_BORDER, GREEN);
                 badge.setTextSize(10);
@@ -163,7 +163,7 @@ final class CashierScreens {
             }
             col.addView(title);
             String hint = WX.equals(id) ? "支持微信零钱及绑定银行卡快捷支付" : ALI.equals(id)
-                    ? "安全快捷支付，支持余额、花呗及银行卡" : "仅用于调试联调，不会产生真实扣款";
+                    ? "安全快捷支付，支持余额、花呗及银行卡" : BuildConfig.DEBUG ? "仅用于调试联调，不会产生真实扣款" : "";
             col.addView(a.label(hint, 12, MUTED, false));
             a.flex(option, col);
             TextView radio = a.label(picked ? "✓" : "", 12, WHITE, true);

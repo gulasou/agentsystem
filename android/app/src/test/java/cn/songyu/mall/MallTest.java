@@ -405,6 +405,8 @@ public class MallTest {
             a.show(CashierScreens.CASHIER);
             assertEquals(BuildConfig.DEBUG ? 3 : 2, a.p2.channels.size());
             assertEquals(BuildConfig.DEBUG, Phase2TestSupport.containsText(a.root, "沙箱"));
+            assertEquals(BuildConfig.DEBUG, Phase2TestSupport.containsText(a.root, "仅非生产"));
+            assertEquals(BuildConfig.DEBUG, Phase2TestSupport.containsText(a.root, "仅用于调试联调"));
             assertEquals(BuildConfig.DEBUG, find(a.root, "DEBUG") != null);
             assertEquals("WECHAT_PAY", a.p2.provider);
             screenshot(a.root, BuildConfig.DEBUG ? "p4_checkout_debug" : "p4_checkout_release");
@@ -1729,6 +1731,119 @@ public class MallTest {
         });
         assertTrue(latch.await(10, java.util.concurrent.TimeUnit.SECONDS));
         shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    @Test public void acP5LegacyCartScopedMerge() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            a.prefs.edit().putInt(":u:cart:P-01", 2).putInt(":v:cart:P-02", 3)
+                    .putInt("branch:u:cart:P-01", 4).putInt("branch:v:cart:P-02", 5).apply();
+            var catalog = new org.json.JSONArray().put(json("code", "P-01", "default_sku_id", "s1"))
+                    .put(json("code", "P-02", "default_sku_id", "s2"));
+            class CartApi extends Api {
+                int merges, failure;
+                JSONObject sent;
+                CartApi(String store) { super("token", store, "http://127.0.0.1:1"); }
+                @Override JSONObject call(String method, String path, JSONObject body, String token) throws Failure {
+                    if (path.equals("/mall")) return json("products", catalog);
+                    if (path.startsWith(shop + "/products?")) return json("items", catalog);
+                    var valid = new org.json.JSONArray();
+                    var cart = json("valid_items", valid, "invalid_items", new org.json.JSONArray());
+                    if (path.equals(shop + "/cart")) return cart;
+                    assertEquals(shop + "/cart/merge", path);
+                    assertEquals("POST", method);
+                    merges++;
+                    sent = body;
+                    if (failure != 0) throw new Failure(failure, json());
+                    valid.put(body.optJSONArray("items").optJSONObject(0));
+                    return json("cart", cart, "warnings", new org.json.JSONArray(), "merged_count", 1);
+                }
+            }
+            a.user = json("id", "u");
+            CartApi api = new CartApi("");
+            a.api = api;
+            a.restoreCart();
+            a.refresh();
+            await(() -> !a.loading);
+            assertEquals(1, api.merges);
+            assertEquals(1, api.sent.getJSONArray("items").length());
+            assertEquals(2, a.cart.rows.get("s1").getInt("qty"));
+            assertEquals(2, a.cart.count());
+            assertFalse(a.prefs.contains(":u:cart:P-01"));
+            assertEquals(3, a.prefs.getInt(":v:cart:P-02", 0));
+            assertEquals(4, a.prefs.getInt("branch:u:cart:P-01", 0));
+
+            CartApi branch = new CartApi("branch");
+            a.api = branch;
+            a.restoreCart();
+            a.refresh();
+            await(() -> !a.loading);
+            assertEquals(1, branch.merges);
+            assertEquals(4, a.cart.count());
+            assertFalse(a.prefs.contains("branch:u:cart:P-01"));
+            assertEquals(5, a.prefs.getInt("branch:v:cart:P-02", 0));
+
+            a.api = api;
+            a.prefs.edit().putInt(":u:cart:P-01", 2).apply();
+            api.failure = 401;
+            a.restoreCart();
+            a.refresh();
+            await(() -> a.user == null);
+            assertEquals(2, a.prefs.getInt(":u:cart:P-01", 0));
+            assertEquals(0, a.cart.count());
+            a.user = json("id", "u");
+            a.api = api;
+            for (int status : new int[]{409, 503, 503}) {
+                api.failure = status;
+                a.restoreCart();
+                a.refresh();
+                await(() -> !a.loading);
+                assertEquals(2, a.prefs.getInt(":u:cart:P-01", 0));
+                assertEquals(3, a.prefs.getInt(":v:cart:P-02", 0));
+                a.user = null;
+                a.restoreCart();
+                assertEquals(0, a.cart.count());
+                a.user = json("id", "u");
+            }
+            assertEquals(4, api.merges); // A lost acknowledgement must not replay an additive merge.
+            a.user = null;
+            a.prefs.edit().putInt(":cart:P-01", 2).apply();
+            a.restoreCart();
+            a.refresh();
+            await(() -> !a.loading);
+            assertEquals(2, a.cart.rows.get("s1").getInt("qty"));
+            assertFalse(a.prefs.contains(":cart:P-01"));
+            assertEquals(2, a.prefs.getInt(":u:cart:P-01", 0));
+        }
+    }
+
+    @Test public void acP5LegacyDetailStopsAfterOneRequest() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            a.offline = false;
+            JSONObject product = json("code", "P-01", "price_cents", 100, "stock_qty", 3);
+            for (boolean choose : new boolean[]{false, true}) {
+                var api = new Api("", "", "http://127.0.0.1:1") {
+                    int calls;
+                    @Override JSONObject call(String method, String path, JSONObject body, String token) throws Failure {
+                        assertEquals(shop + "/products/P-01", path);
+                        if (++calls > 1) throw new Failure(503, json());
+                        return json("code", "P-01", "price_cents", 100, "stock_qty", 3);
+                    }
+                };
+                a.api = api;
+                org.robolectric.shadows.ShadowToast.reset();
+                if (choose) a.showSheet(product);
+                else a.cart.add(product, null, 1);
+                await(() -> org.robolectric.shadows.ShadowToast.getTextOfLatestToast() != null);
+                assertEquals(1, api.calls);
+                assertFalse(a.cart.pending);
+                assertNull(a.sheet);
+                assertEquals(0, a.cart.count());
+            }
+        }
     }
 
     @Test public void acP5ImageLruAndSingleGallery() throws Exception {

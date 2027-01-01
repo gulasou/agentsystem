@@ -94,35 +94,78 @@ final class ShoppingCart {
         return sum;
     }
 
-    void sync(Runnable done) {
+    private Set<String> appendLegacy(JSONArray items, JSONArray catalog) {
+        if (a.prefs.contains(a.scope() + ":legacyMerging")) return Collections.emptySet();
+        String prefix = a.scope() + ":cart:";
+        Map<String, JSONObject> legacy = new HashMap<>();
+        for (var entry : a.prefs.getAll().entrySet()) {
+            if (items.length() >= 100) break;
+            if (!entry.getKey().startsWith(prefix) || !(entry.getValue() instanceof Integer qty) || qty <= 0) continue;
+            String code = entry.getKey().substring(prefix.length());
+            JSONObject row = json("product_code", code, "qty", Math.min(99, qty), "selected", true);
+            legacy.put(code, row);
+            items.put(row);
+        }
+        if (legacy.isEmpty()) return Collections.emptySet();
+        // On sign-in the catalog can be paged. The server resolves omitted SKU IDs to the default.
+        if (catalog == null) catalog = new JSONArray(a.products.values());
+        for (int i = 0; i < catalog.length(); i++) {
+            JSONObject p = catalog.optJSONObject(i);
+            JSONObject row = legacy.get(p.optString("code"));
+            if (row != null) put(row, "sku_id", p.optString("default_sku_id", null));
+        }
+        return legacy.keySet();
+    }
+
+    void sync(Runnable done) { sync(null, done); }
+
+    void sync(JSONArray catalog, Runnable done) {
         if (pending) return;
         JSONArray guest;
         try { guest = new JSONArray(a.prefs.getString(local(), "[]")); }
         catch (JSONException ignored) { guest = new JSONArray(); }
         String marker = a.scope() + ":merging";
-        if (guest.length() == 0) {
-            request("GET", "", null, done);
-            return;
-        }
         JSONArray items = new JSONArray();
         for (int i = 0; i < guest.length(); i++) {
             JSONObject row = guest.optJSONObject(i);
             items.put(json("product_code", row.optString("product_code"), "sku_id", row.optString("sku_id"),
                     "qty", row.optInt("qty"), "selected", row.optBoolean("selected")));
         }
-        // Merge is additive. An interrupted response must never be replayed automatically.
-        a.prefs.edit().putString(marker, guest.toString()).remove(local()).apply();
-        request("POST", "/merge", json("items", items), done);
+        Set<String> legacy = appendLegacy(items, catalog);
+        if (items.length() == 0) {
+            request("GET", "", null, done);
+            return;
+        }
+        // Merge is additive. Keep the original account keys locked until the response is known.
+        var edit = a.prefs.edit().putString(marker, guest.toString()).remove(local());
+        if (!legacy.isEmpty()) edit.putStringSet(a.scope() + ":legacyMerging", legacy);
+        edit.apply();
+        request("POST", "/merge", json("items", items), done, legacy);
     }
 
     private void request(String method, String path, JSONObject body, Runnable done) {
+        request(method, path, body, done, Collections.emptySet());
+    }
+
+    private void request(String method, String path, JSONObject body, Runnable done, Set<String> legacy) {
         if (pending) return;
         pending = true;
         a.request(method, a.api.shop + "/cart" + path, body, data -> {
             pending = false;
             if (path.equals("/merge")) {
-                a.prefs.edit().remove(a.scope() + ":merging").apply();
-                warning = data.optJSONArray("warnings").length() > 0;
+                var edit = a.prefs.edit().remove(a.scope() + ":merging");
+                JSONArray warnings = data.optJSONArray("warnings");
+                warning = warnings.length() > 0;
+                if (!legacy.isEmpty()) {
+                    edit.remove(a.scope() + ":legacyMerging");
+                    for (int i = 0; i < warnings.length(); i++) {
+                        JSONObject w = warnings.optJSONObject(i);
+                        if (w.optInt("final_qty") == 0) legacy.remove(w.optString("product_code"));
+                    }
+                    if (data.optInt("merged_count", 1) > 0)
+                        for (String code : legacy) edit.remove(a.scope() + ":cart:" + code);
+                }
+                edit.apply();
             }
             JSONObject cart = data.has("cart") ? data.optJSONObject("cart") : data;
             rows.clear();
@@ -140,9 +183,14 @@ final class ShoppingCart {
             pending = false;
             if (path.equals("/merge")) {
                 String marker = a.scope() + ":merging";
-                if (e.status >= 400 && e.status < 500)
-                    a.prefs.edit().putString(local(), a.prefs.getString(marker, "[]")).remove(marker).apply();
-                else a.toast("合并结果暂未确认，请刷新购物车核对商品");
+                if (e.status >= 400 && e.status < 500) {
+                    var edit = a.prefs.edit().remove(marker);
+                    if (!legacy.isEmpty()) edit.remove(a.scope() + ":legacyMerging");
+                    String guest = a.prefs.getString(marker, "[]");
+                    if (!guest.equals("[]")) edit.putString(local(), guest);
+                    edit.apply();
+                    if (e.status == 401) return; // MainActivity handles session expiry.
+                } else a.toast("合并结果暂未确认，请刷新购物车核对商品");
             }
             if (a.reading && a.screen.equals(LOGIN)) { a.reading = false; a.show(""); }
             if (a.loading) done.run();
@@ -158,11 +206,12 @@ final class ShoppingCart {
     void add(JSONObject p, JSONObject sku, int qty) {
         if (a.offline || pending) { a.toast(a.offline ? "请先连接商城服务" : "正在同步购物车，请稍后再试"); return; }
         if (sku == null) {
+            if (a.unavailableSpecs(p)) return;
             // The default may be off shelf even when one other SKU is still active.
             JSONArray options = p.optJSONArray("skus");
             if (options == null) {
                 pending = true;
-                a.request(a.api.shop + "/products/" + Uri.encode(p.optString("code")), null, detail -> {
+                a.requestProduct(p.optString("code"), detail -> {
                     pending = false;
                     add(detail, null, qty);
                 }, failure -> { pending = false; a.error(failure); });
