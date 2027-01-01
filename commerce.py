@@ -17,6 +17,7 @@ import media
 import merchant
 import migration
 import payment_ownership
+import production
 from customer import ADDRESS_FIELDS, Page, User, fail, optional_customer, owned_address
 from migration import now
 from providers.logistics import fallback, logistics_provider, mask_tracking_text
@@ -101,12 +102,29 @@ def products(store_id: str, q: Annotated[str, Field(max_length=60)] = '', page: 
 
 
 @router.get(STORE + "/products/{code}")
-def product(store_id: str, code: str):
+def product(store_id: str, code: str, user: str | None = Depends(optional_customer)):
     with merchant.database() as db:
         row = db.execute("SELECT * FROM products WHERE code=? AND status='ACTIVE'", (code,)).fetchone()
         if not row:
             raise HTTPException(404, "商品不存在")
-        return product_data(db, row) | dict(skus=catalog.skus(db, code, True), images=media.images(db, code))
+        favorite = user and db.execute('''SELECT 1 FROM customer_favorites
+                                          WHERE store_id=? AND customer_id=? AND product_code=?''',
+                                       (store_key(), user, code)).fetchone()
+        return product_data(db, row) | dict(skus=catalog.skus(db, code, True), images=media.images(db, code),
+                                            is_favorited=bool(favorite), review_summary=review_summary(db, code))
+
+
+def review_summary(db, code):
+    count, average, rate = db.execute('''SELECT count(*),round(avg(rating),1),round(avg(rating>=4)*100)
+                                         FROM product_reviews WHERE store_id=? AND product_code=? AND status='VISIBLE' ''',
+                                      (store_key(), code)).fetchone()
+    return dict(review_count=count, avg_rating=average or 0.0, positive_rate=int(rate or 0))
+
+
+def review_expired(order):
+    days = production.review_window()
+    return bool(days and (not order['completed_at'] or
+                (datetime.now(timezone.utc) - datetime.fromisoformat(order['completed_at'])).days >= days))
 
 
 def put_category(store_id: str, code: str, body: ProductCategory):
@@ -210,6 +228,8 @@ class Checkout(BaseModel):
     client_request_id: str = Field(min_length=1, max_length=128, pattern=r"^\S+$")
     address_id: str | None = None
     items: list[Item] = Field(min_length=1, max_length=100)
+    user_coupon_id: str | None = Field(None, min_length=1, max_length=128)
+    expected_coupon_discount_cents: Amount | None = None
 
 
 def store_key():
@@ -247,7 +267,11 @@ def detail(db, number):
         result.pop(key)
     result["address_snapshot"] = json.loads(result.pop("address_snapshot_json"))
     result["logistics_events"] = json.loads(result.pop("logistics_events_json"))
-    result["items"] = [dict(r) for r in db.execute("SELECT * FROM order_items WHERE order_no=? ORDER BY id", (number,))]
+    eligible = result['status'] == 'COMPLETED' and not review_expired(result)
+    items = db.execute('''SELECT i.*,i.id order_item_id,coalesce(r.id,'') review_id FROM order_items i
+                          LEFT JOIN product_reviews r ON r.order_no=i.order_no AND r.order_item_id=i.id
+                          WHERE i.order_no=? ORDER BY i.id''', (number,))
+    result['items'] = [dict(r, can_review=eligible and not r['review_id']) for r in items]
     result["status_logs"] = [dict(r) for r in db.execute(
         "SELECT * FROM order_status_logs WHERE order_no=? ORDER BY id", (number,))]
     add_progress(db, result)
@@ -280,6 +304,71 @@ def audit(db, number, previous, status, actor, user, reason, stamp):
                (number, previous, status, actor, user, reason, stamp))
 
 
+def price_items(db, items, check_expected=True):
+    lines, changed = [], []
+    total = 0
+    for item in items:
+        code = item.product_code
+        product = catalog.require_product(db, code)
+        if product['status'] != 'ACTIVE':
+            fail(409, 'PRODUCT_UNAVAILABLE', '商品已下架', product_code=code, sku_id=item.sku_id)
+        sku = db.execute("SELECT * FROM product_skus WHERE product_code=? AND sku_id=? AND status='ACTIVE'",
+                         (code, item.sku_id)).fetchone()
+        if not sku:
+            fail(409, 'SKU_UNAVAILABLE', '该规格已失效', product_code=code, sku_id=item.sku_id)
+        price = sku['price_cents']
+        if check_expected and item.expected_unit_price_cents != price:
+            changed.append(dict(product_code=code, sku_id=item.sku_id, expected_price_cents=item.expected_unit_price_cents,
+                                current_price_cents=price))
+        total += price * item.qty
+        lines.append((code, product['name'], product['primary_image_url'], price, item.qty, price * item.qty,
+                      item.sku_id, sku['spec_name'], sku['image_url'] or product['primary_image_url']))
+    if changed:
+        fail(409, 'PRICE_CHANGED', '商品价格已更新，请重新确认后再提交', changed_items=changed, **changed[0])
+    if total > 2**63 - 1:
+        fail(422, "INVALID_ORDER_ITEMS", "订单金额超出范围")
+    return total, lines
+
+
+def coupon_issue(coupon, total, stamp):
+    if not coupon or coupon['status'] == 'USED':
+        return 'COUPON_NOT_AVAILABLE', '优惠券不可用'
+    if coupon['status'] == 'EXPIRED' or coupon['valid_until'] <= stamp:
+        return 'COUPON_EXPIRED', '优惠券已过期'
+    if coupon['valid_from'] > stamp:
+        return 'COUPON_NOT_AVAILABLE', '尚未到生效时间'
+    gap = coupon['min_spend_cents'] - total
+    if gap > 0:
+        return 'COUPON_THRESHOLD_NOT_MET', f'还差 ¥{gap // 100}.{gap % 100:02d} 可用'
+
+
+def redeem(db, user, body, total, number, stamp):
+    discount, template, name = 0, '', ''
+    if body.user_coupon_id:
+        key = (body.user_coupon_id, store_key(), user)
+        coupon = db.execute('SELECT * FROM user_coupons WHERE id=? AND store_id=? AND customer_id=?', key).fetchone()
+        issue = coupon_issue(coupon, total, stamp)
+        if issue:
+            fail(409, *issue)
+        discount, template, name = coupon['discount_cents'], coupon['template_id'], coupon['coupon_name']
+        if not db.execute('''UPDATE user_coupons SET status='USED',used_order_no=?,used_at=?,updated_at=?
+                             WHERE id=? AND store_id=? AND customer_id=? AND status='AVAILABLE' ''',
+                          (number, stamp, stamp, *key)).rowcount:
+            fail(409, 'COUPON_NOT_AVAILABLE', '优惠券不可用')
+    if total - discount < 1:
+        fail(409, 'COUPON_NOT_AVAILABLE', '实付金额不能低于一分')
+    if body.expected_coupon_discount_cents is not None and body.expected_coupon_discount_cents != discount:
+        fail(409, 'COUPON_DISCOUNT_CHANGED', '优惠金额已变更，请重新确认')
+    return body.user_coupon_id or '', template, name, discount
+
+
+def return_coupon(db, number, stamp):
+    db.execute('''UPDATE user_coupons SET status=CASE WHEN valid_until>? THEN 'AVAILABLE' ELSE 'EXPIRED' END,
+                  used_order_no='',used_at=NULL,updated_at=?
+                  WHERE used_order_no!='' AND used_order_no=? AND store_id=? AND status='USED' ''',
+               (stamp, stamp, number, store_key()))
+
+
 @router.post("/mall/orders", status_code=201)
 @router.post(STORE + "/orders", status_code=201)
 def checkout(user: User, body: Checkout, response: Response, store_id: str = "default"):
@@ -304,6 +393,8 @@ def checkout(user: User, body: Checkout, response: Response, store_id: str = "de
             fail(422, 'INVALID_ORDER_ITEMS', '同一规格不能重复提交')
         payload = {'address_id': body.address_id, 'items': [item.model_dump(exclude={'sku_id'} if item.sku_id == '' else set())
                                                             for item in items]}
+        # Omitted coupon fields must preserve pre-v6 request hashes.
+        payload.update(body.model_dump(include={'user_coupon_id', 'expected_coupon_discount_cents'}, exclude_none=True))
         digest = merchant.session_digest(json.dumps(payload, sort_keys=True, separators=(',', ':'))).hex()
         if row:
             if digest != row['request_payload_hash']:
@@ -313,31 +404,12 @@ def checkout(user: User, body: Checkout, response: Response, store_id: str = "de
             return {**detail(db, row['order_no']), 'idempotent_replay': True}
         address = owned_address(db, user, body.address_id, checkout=True)
         snapshot = json.dumps({k: address[k] for k in ADDRESS_FIELDS}, ensure_ascii=False)
-        lines, changed = [], []
-        total = 0
-        for item in items:
-            code = item.product_code
-            product = catalog.require_product(db, code)
-            if product['status'] != 'ACTIVE':
-                fail(409, 'PRODUCT_UNAVAILABLE', '商品已下架', product_code=code, sku_id=item.sku_id)
-            sku = db.execute("SELECT * FROM product_skus WHERE product_code=? AND sku_id=? AND status='ACTIVE'",
-                             (code, item.sku_id)).fetchone()
-            if not sku:
-                fail(409, 'SKU_UNAVAILABLE', '该规格已失效', product_code=code, sku_id=item.sku_id)
-            price = sku['price_cents']
-            if item.expected_unit_price_cents != price:
-                changed.append(dict(product_code=code, sku_id=item.sku_id, expected_price_cents=item.expected_unit_price_cents,
-                                    current_price_cents=price))
-            total += price * item.qty
-            lines.append((code, product['name'], product['primary_image_url'], price, item.qty, price * item.qty,
-                          item.sku_id, sku['spec_name'], sku['image_url'] or product['primary_image_url']))
-        if changed:
-            fail(409, 'PRICE_CHANGED', '商品价格已更新，请重新确认后再提交', changed_items=changed, **changed[0])
-        if total > 2**63 - 1:
-            fail(422, "INVALID_ORDER_ITEMS", "订单金额超出范围")
+        total, lines = price_items(db, items)
         created = datetime.now(timezone.utc)
         stamp = created.isoformat()
         deadline = (created + timedelta(minutes=30)).isoformat()
+        number = created.strftime("SY%Y%m%d%H%M%S") + f"{secrets.randbelow(10**10):010d}"
+        coupon_id, template, name, discount = redeem(db, user, body, total, number, stamp)
         for item in items:
             if not db.execute("""UPDATE product_skus SET stock_qty=stock_qty-?,updated_at=?,version=version+1
                                  WHERE sku_id=? AND status='ACTIVE' AND stock_qty>=?""",
@@ -348,11 +420,12 @@ def checkout(user: User, body: Checkout, response: Response, store_id: str = "de
             catalog.aggregate(db, item.product_code, False)
             db.execute('DELETE FROM cart_items WHERE store_id=? AND customer_id=? AND sku_id=? AND selected=1',
                        (store_key(), user, item.sku_id))
-        number = created.strftime("SY%Y%m%d%H%M%S") + f"{secrets.randbelow(10**10):010d}"
         db.execute("""INSERT INTO orders(order_no,store_id,customer_id,client_request_id,request_payload_hash,
-                      status,subtotal_cents,payable_cents,address_snapshot_json,payment_deadline_at,created_at,updated_at)
-                      VALUES(?,?,?,?,?,'PENDING_PAYMENT',?,?,?,?,?,?)""",
-                   (number, store_key(), user, body.client_request_id, digest, total, total, snapshot, deadline, stamp, stamp))
+                      status,subtotal_cents,payable_cents,address_snapshot_json,payment_deadline_at,created_at,updated_at,
+                      user_coupon_id,coupon_template_id,coupon_name_snapshot,coupon_discount_cents)
+                      VALUES(?,?,?,?,?,'PENDING_PAYMENT',?,?,?,?,?,?,?,?,?,?)""",
+                   (number, store_key(), user, body.client_request_id, digest, total, total - discount, snapshot, deadline, stamp, stamp,
+                    coupon_id, template, name, discount))
         db.executemany("""INSERT INTO order_items(order_no,product_code,product_name_snapshot,product_image_snapshot,
                           unit_price_cents_snapshot,qty,line_total_cents,sku_id,sku_name_snapshot,sku_image_snapshot)
                           VALUES(?,?,?,?,?,?,?,?,?,?)""",
@@ -369,6 +442,7 @@ def cancel_pending(db, number, user, reason, timeout=False):
     if not updated:
         fail(409, "INVALID_STATUS_TRANSITION", "只能取消待支付订单")
     restore_inventory(db, number, stamp)
+    return_coupon(db, number, stamp)
     db.execute("UPDATE payment_intents SET status=?,updated_at=? WHERE order_no=? AND status='CREATED'",
                ("EXPIRED" if timeout else "CANCELED", stamp, number))
     audit(db, number, "PENDING_PAYMENT", "CANCELED", "SYSTEM" if timeout else "CUSTOMER",

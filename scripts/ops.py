@@ -42,7 +42,7 @@ def inspect_db(path, verify=False):
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in (
             "accounts", "sessions", "customers", "customer_addresses", "settings", "products", "orders", "order_items",
-            "product_skus", "product_images", "cart_items",
+            "product_skus", "product_images", "cart_items", *migration.MALL_TABLES,
             "order_status_logs", "after_sales", "after_sale_logs", "payment_intents", "payment_transactions",
             "refund_transactions", "payment_ownership", "order_shipment_events", "tickets", "conversations", "messages") if name in tables}
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -78,13 +78,14 @@ def media_files(root, paths, check_references=True):
         if not check_references:
             continue
         with production.connect(path) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='product_images'").fetchone():
-                for name, sha in db.execute('SELECT file_name,sha256 FROM product_images'):
-                    check(files.get(store + '/' + name) == sha)
+            for table in ('product_images', 'review_images'):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    for name, sha in db.execute(f'SELECT file_name,sha256 FROM {table}'):
+                        check(files.get(store + '/' + name) == sha)
     return files
 
 
-def verify(manifest, include_media=False):
+def verify(manifest, include_media=False, *, emergency=False):
     data = json.loads(manifest.read_text(encoding="utf-8"))
     check(data["service"] == "songyu-mall" and isinstance(data["files"], list))
     check(datetime.fromisoformat(data["created_at"]).utcoffset() == timedelta(0))
@@ -108,7 +109,7 @@ def verify(manifest, include_media=False):
     check(data["schema_version"] == inspect_db(paths["main"])["schema_version"])
     if include_media or 'media_files' in data:
         media = manifest.parent / 'media'
-        check(media.is_dir() and data['media_files'] == media_files(media, paths, check_references=False))
+        check(media.is_dir() and data['media_files'] == media_files(media, paths, check_references=not emergency))
         check({path.relative_to(media).as_posix() for path in media.rglob('*') if not path.is_dir()}
               == set(data['media_files']))
     return paths
@@ -145,7 +146,7 @@ def backup(output, tag="backup", verify_files=True, retention_days=None, include
             check(digest(destination) == sha)
     manifest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     if verify_files or retention_days:
-        verify(manifest)
+        verify(manifest, emergency=emergency)
     if retention_days:
         for old in root.glob("*/manifest.json"):
             if old == manifest or old.parent.is_symlink() or old.parent.resolve().parent != root:
@@ -197,6 +198,9 @@ def migrate(paths):
             changes[role] = dict(before=before["schema_version"], after=migration.SCHEMA_VERSION,
                                  row_counts=before["row_counts"])
             if role != 'tickets':
+                created = sorted(set(migration.MALL_TABLES) - before['row_counts'].keys())
+                changes[role]['mall'] = dict(created=created, backfilled=sum(
+                    db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in created))
                 count = db.execute('SELECT count(*) FROM product_skus').fetchone()[0]
                 changes[role]['catalog'] = dict(created='product_skus' not in before['row_counts'],
                                                 backfilled=count - before['row_counts'].get('product_skus', 0))

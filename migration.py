@@ -200,7 +200,7 @@ INDEXES = (
 )
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 CATALOG_INDEXES = (
     "INDEX idx_products_status_cat_price ON products(status,category,price_cents ASC,code ASC)",
@@ -214,16 +214,118 @@ CATALOG_INDEXES = (
 )
 
 
-def check_catalog(db):
-    for definition in CATALOG_INDEXES:
+MALL_INDEXES = (
+    "INDEX idx_ctpl_store_status_created ON coupon_templates(store_id,status,created_at DESC)",
+    "INDEX idx_ucpn_store_cust_status_until ON user_coupons(store_id,customer_id,status,valid_until ASC)",
+    "INDEX idx_ucpn_store_cust_tpl ON user_coupons(store_id,customer_id,template_id)",
+    "INDEX idx_ucpn_used_order ON user_coupons(used_order_no) WHERE used_order_no != ''",
+    "INDEX idx_fav_store_cust_created ON customer_favorites(store_id,customer_id,created_at DESC)",
+    "INDEX idx_rev_store_prod_status_created ON product_reviews(store_id,product_code,status,created_at DESC)",
+    "INDEX idx_rev_store_cust_created ON product_reviews(store_id,customer_id,created_at DESC)",
+    "INDEX idx_rimg_review_sort ON review_images(review_id,sort_order ASC,id ASC)",
+)
+
+MALL_TABLES = ('coupon_templates', 'user_coupons', 'customer_favorites', 'product_reviews', 'review_images', 'cart_merge_logs')
+COUPON_COLUMNS = {
+    'user_coupon_id': "TEXT NOT NULL DEFAULT ''",
+    'coupon_template_id': "TEXT NOT NULL DEFAULT ''",
+    'coupon_name_snapshot': "TEXT NOT NULL DEFAULT ''",
+    'coupon_discount_cents': "INTEGER NOT NULL DEFAULT 0 CHECK(coupon_discount_cents>=0)",
+}
+
+
+def upgrade_mall(db):
+    schema_statements(db, '''
+        CREATE TABLE IF NOT EXISTS coupon_templates (
+            id TEXT PRIMARY KEY, store_id TEXT NOT NULL, name TEXT NOT NULL,
+            min_spend_cents INTEGER NOT NULL CHECK(min_spend_cents>=2),
+            discount_cents INTEGER NOT NULL CHECK(discount_cents>=1 AND discount_cents<min_spend_cents),
+            total_quota INTEGER NOT NULL CHECK(total_quota BETWEEN 1 AND 100000),
+            claimed_count INTEGER NOT NULL DEFAULT 0 CHECK(claimed_count BETWEEN 0 AND total_quota),
+            per_user_limit INTEGER NOT NULL DEFAULT 1 CHECK(per_user_limit BETWEEN 1 AND 20 AND per_user_limit<=total_quota),
+            validity_type TEXT NOT NULL CHECK(validity_type IN ('FIXED_RANGE','DAYS_AFTER_CLAIM')),
+            valid_from TEXT, valid_until TEXT, valid_days INTEGER CHECK(valid_days BETWEEN 1 AND 365),
+            status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','DISABLED')),
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_coupons (
+            id TEXT PRIMARY KEY, store_id TEXT NOT NULL, customer_id TEXT NOT NULL, template_id TEXT NOT NULL,
+            coupon_name TEXT NOT NULL, min_spend_cents INTEGER NOT NULL, discount_cents INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK(status IN ('AVAILABLE','USED','EXPIRED')),
+            valid_from TEXT NOT NULL, valid_until TEXT NOT NULL, used_order_no TEXT NOT NULL DEFAULT '',
+            used_at TEXT, claimed_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS customer_favorites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, store_id TEXT NOT NULL, customer_id TEXT NOT NULL,
+            product_code TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(store_id,customer_id,product_code)
+        );
+        CREATE TABLE IF NOT EXISTS product_reviews (
+            id TEXT PRIMARY KEY, store_id TEXT NOT NULL, product_code TEXT NOT NULL, order_no TEXT NOT NULL,
+            order_item_id INTEGER NOT NULL, customer_id TEXT NOT NULL, author_name_snapshot TEXT NOT NULL,
+            sku_name_snapshot TEXT NOT NULL DEFAULT '', rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+            content TEXT NOT NULL DEFAULT '', is_anonymous INTEGER NOT NULL DEFAULT 0 CHECK(is_anonymous IN (0,1)),
+            status TEXT NOT NULL DEFAULT 'VISIBLE' CHECK(status IN ('VISIBLE','HIDDEN')), hidden_reason TEXT NOT NULL DEFAULT '',
+            merchant_reply TEXT NOT NULL DEFAULT '', merchant_replied_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            UNIQUE(order_no,order_item_id)
+        );
+        CREATE TABLE IF NOT EXISTS review_images (
+            id TEXT PRIMARY KEY, store_id TEXT NOT NULL, customer_id TEXT NOT NULL, review_id TEXT NOT NULL DEFAULT '',
+            file_name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, mime_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK(size_bytes>0), width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cart_merge_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, store_id TEXT NOT NULL, customer_id TEXT NOT NULL,
+            merge_request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response_json TEXT NOT NULL, created_at TEXT NOT NULL,
+            UNIQUE(store_id,customer_id,merge_request_id)
+        );
+    ''')
+    columns = {row[1] for row in db.execute('PRAGMA table_info(orders)')}
+    for name, definition in COUPON_COLUMNS.items():
+        if name not in columns:
+            db.execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
+    for definition in MALL_INDEXES:
+        db.execute('CREATE ' + definition.replace('INDEX ', 'INDEX IF NOT EXISTS ', 1))
+    check_mall(db)
+
+
+def check_mall(db):
+    check_indexes(db, MALL_INDEXES)
+    for table, columns in (
+        ('customer_favorites', ['store_id', 'customer_id', 'product_code']),
+        ('product_reviews', ['order_no', 'order_item_id']),
+        ('review_images', ['file_name']),
+        ('cart_merge_logs', ['store_id', 'customer_id', 'merge_request_id']),
+    ):
+        check_unique(db, table, columns)
+    db.execute('SELECT user_coupon_id,coupon_template_id,coupon_name_snapshot,coupon_discount_cents FROM orders LIMIT 0')
+    db.execute('SELECT id,name,min_spend_cents,discount_cents,total_quota,claimed_count,per_user_limit,'
+               'validity_type,valid_from,valid_until,valid_days,updated_at FROM coupon_templates LIMIT 0')
+    db.execute('SELECT id,coupon_name,min_spend_cents,discount_cents,valid_from,used_at,claimed_at,updated_at FROM user_coupons LIMIT 0')
+    db.execute('SELECT id,author_name_snapshot,sku_name_snapshot,rating,content,is_anonymous,hidden_reason,'
+               'merchant_reply,merchant_replied_at,updated_at FROM product_reviews LIMIT 0')
+    db.execute('SELECT store_id,customer_id,url,mime_type,size_bytes,width,height,sha256,created_at FROM review_images LIMIT 0')
+    db.execute('SELECT payload_hash,response_json,created_at FROM cart_merge_logs LIMIT 0')
+
+
+def check_indexes(db, definitions):
+    for definition in definitions:
         name = definition.split(' ON ')[0].split()[-1]
         row = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
         if not row or ''.join(row[0].lower().split()) != 'create' + ''.join(definition.lower().split()):
             raise ValueError(name)
+
+
+def check_unique(db, table, columns):
     if not any([col[2] for col in db.execute('SELECT * FROM pragma_index_info(?)', (idx[1],))]
-               == ['store_id', 'customer_id', 'sku_id'] for idx in db.execute('PRAGMA index_list(cart_items)').fetchall()
+               == columns for idx in db.execute(f'PRAGMA index_list({table})')
                if idx[2] and not idx[4]):
-        raise ValueError('cart_items')
+        raise ValueError(table)
+
+
+def check_catalog(db):
+    check_indexes(db, CATALOG_INDEXES)
+    check_unique(db, 'cart_items', ['store_id', 'customer_id', 'sku_id'])
     db.execute('SELECT category,sold_count FROM products LIMIT 0')
     db.execute('SELECT sku_id,sku_name_snapshot,sku_image_snapshot FROM order_items LIMIT 0')
     db.execute('SELECT file_name,url,mime_type,size_bytes,width,height,sha256 FROM product_images LIMIT 0')
@@ -288,6 +390,7 @@ def upgrade_store(db):
     db.execute("CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
     db.execute("INSERT OR IGNORE INTO store_meta VALUES('index_version','1',?)", (now(),))
     upgrade_catalog(db)
+    upgrade_mall(db)
     previous = db.execute("SELECT sql FROM sqlite_master WHERE name='bump_products_UPDATE'").fetchone()
     if previous and 'UPDATE OF' not in previous[0]:
         db.execute('DROP TRIGGER bump_products_UPDATE')

@@ -953,7 +953,7 @@ class PhaseFour(PaymentFixture):
         with patch.dict(os.environ, self.production_config()):
             self.cli("preflight_check", "--env", "production", "--json")
         for path in stores:
-            self.assertEqual(self.query("PRAGMA user_version", path=path)[0]["user_version"], 5)
+            self.assertEqual(self.query("PRAGMA user_version", path=path)[0]["user_version"], 6)
             self.assertTrue(self.query("SELECT 1 FROM sqlite_master WHERE name='idx_pi_provider_out_trade_no'", path=path))
         if version == 3:
             self.assertEqual(self.query("SELECT provider_channel,provider_out_trade_no FROM payment_intents"),
