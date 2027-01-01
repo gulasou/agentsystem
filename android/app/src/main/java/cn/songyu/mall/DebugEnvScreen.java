@@ -165,7 +165,8 @@ final class DebugEnvScreen {
         path.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         activity.flex(row, path);
         TextView status = activity.label(message, 12, color, true);
-        status.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        status.setTypeface(Typeface.DEFAULT);
+        status.setFontFeatureSettings("tnum");
         status.setSingleLine();
         row.addView(status);
         card.addView(row);
@@ -177,6 +178,15 @@ final class DebugEnvScreen {
             summary.setLineSpacing(0, 1.4f);
             card.addView(summary);
         }
+    }
+
+    static String elapsed(long nanos) {
+        return " · " + (nanos < 1_000_000 ? "<1" : nanos / 1_000_000) + " ms";
+    }
+
+    void complete(int position, String reason, long nanos) {
+        if (reason.isEmpty()) result(position, "正常" + elapsed(nanos), DONE_FG, DONE_BG, DONE_BORDER);
+        else result(position, "失败 · " + reason + elapsed(nanos), RED, PINK, FAIL_BORDER);
     }
 
     private void probe() {
@@ -198,13 +208,10 @@ final class DebugEnvScreen {
                     Api.Failure failure = Api.Failure.from(exception);
                     error = failure.status > 0 ? String.valueOf(failure.status) : "连接异常";
                 }
-                String elapsed = " · " + (System.nanoTime() - start) / 1_000_000 + " ms";
+                long duration = System.nanoTime() - start;
                 String reason = error;
                 activity.handler.post(() -> {
-                    if (base.contentEquals(input.getText())) {
-                        if (reason.isEmpty()) result(position, "正常" + elapsed, DONE_FG, DONE_BG, DONE_BORDER);
-                        else result(position, "失败 · " + reason + elapsed, RED, PINK, FAIL_BORDER);
-                    }
+                    if (base.contentEquals(input.getText())) complete(position, reason, duration);
                     if (--pending == 0) {
                         check.setText("立即检测");
                         enable(check, ServiceUrl.valid(input.getText().toString()));

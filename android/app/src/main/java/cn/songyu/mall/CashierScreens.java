@@ -141,6 +141,7 @@ final class CashierScreens {
             a.handler.post(a.tick);
         }
         LinearLayout methods = a.card();
+        methods.setTag("channels");
         methods.addView(a.label("选择支付方式", 14, INK, true));
         for (String id : p.channels.keySet()) {
             boolean picked = id.equals(p.provider);
@@ -171,6 +172,7 @@ final class CashierScreens {
             if (picked) a.round(radio, GREEN, 10);
             else a.outline(radio, WHITE, GHOST_BORDER, 10);
             option.addView(radio, a.dp(20), a.dp(20));
+            option.setTag("channel");
             option.setSelected(picked);
             if (a.busy) { option.setEnabled(false); option.setAlpha(.6f); }
             else option.setOnClickListener(v -> { if (!a.busy) { select(p, id); a.render(); } });
@@ -194,15 +196,9 @@ final class CashierScreens {
             return;
         }
         String label = ALI.equals(p.provider) ? "支付宝支付" : name(p.provider);
+        bar.setTag("payAction");
         if (a.busy) {
-            LinearLayout loading = a.box(true, 0);
-            loading.setGravity(Gravity.CENTER);
-            a.round(loading, GREEN, 24);
-            loading.setAlpha(.92f);
-            loading.addView(Phase2Ui.spinner(a, WHITE), a.dp(15), a.dp(15));
-            a.gap(loading, 8);
-            loading.addView(a.label("正在拉起" + label + "…", 14, WHITE, true));
-            bar.addView(loading, MATCH_PARENT, a.dp(44));
+            launching(a, bar);
         } else bar.addView(a.button(label + " " + money(payable), true, () -> submit(a)), MATCH_PARENT, a.dp(44));
     }
 
@@ -217,6 +213,17 @@ final class CashierScreens {
         a.gap(row, size == 32 ? 10 : 6);
     }
 
+    private static void launching(MainActivity a, LinearLayout bar) {
+        bar.removeAllViews();
+        LinearLayout loading = a.box(true, 0);
+        loading.setGravity(Gravity.CENTER);
+        a.round(loading, GREEN, 24);
+        loading.addView(Phase2Ui.spinner(a, WHITE), a.dp(15), a.dp(15));
+        a.gap(loading, 8);
+        loading.addView(a.label("正在拉起" + name(a.p2.provider) + "…", 14, WHITE, true));
+        bar.addView(loading, MATCH_PARENT, a.dp(44));
+    }
+
     private static void submit(MainActivity a) {
         Phase2State p = a.p2;
         if (a.busy || !p.channels.containsKey(p.provider)) return;
@@ -224,7 +231,16 @@ final class CashierScreens {
         if (p.payRequestId.isEmpty()) p.payRequestId = UUID.randomUUID().toString();
         p.lastPayRequestId = p.payRequestId;
         a.busy = true;
-        a.render();
+        a.root.findViewWithTag("back").setEnabled(false);
+        LinearLayout methods = a.root.findViewWithTag("channels");
+        for (int i = 0; i < methods.getChildCount(); i++) {
+            android.view.View option = methods.getChildAt(i);
+            if (!"channel".equals(option.getTag())) continue;
+            option.setAlpha(.6f);
+            option.setEnabled(false);
+            option.setClickable(false);
+        }
+        launching(a, a.root.findViewWithTag("payAction"));
         int current = a.navigation;
         a.request(path(a) + "/payment-intents", json("client_request_id", p.payRequestId, "provider", p.provider), intent -> {
             if (current != a.navigation) return;
@@ -355,8 +371,15 @@ final class CashierScreens {
             spinner.setPadding(a.dp(12), a.dp(12), a.dp(12), a.dp(12));
             a.outline(spinner, bg, border, 28);
             hero.addView(spinner, a.dp(56), a.dp(56));
+        } else if (closed) {
+            ImageView clock = new ImageView(a);
+            clock.setImageResource(R.drawable.timeout_clock);
+            clock.setContentDescription("支付超时");
+            clock.setPadding(a.dp(17), a.dp(17), a.dp(17), a.dp(17));
+            a.outline(clock, bg, border, 28);
+            hero.addView(clock, a.dp(56), a.dp(56));
         } else {
-            TextView circle = a.label(success ? "✓" : closed ? "◷" : warm ? "i" : "×", 26, color, true);
+            TextView circle = a.label(success ? "✓" : warm ? "i" : "×", 26, color, true);
             circle.setGravity(Gravity.CENTER);
             a.outline(circle, bg, border, 28);
             hero.addView(circle, a.dp(56), a.dp(56));

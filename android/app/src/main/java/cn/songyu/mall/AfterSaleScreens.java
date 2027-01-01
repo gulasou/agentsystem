@@ -83,7 +83,7 @@ final class AfterSaleScreens {
             JSONObject first = lines.optJSONObject(0);
             a.line(summary, first.optString("product_image_snapshot"), first.optString("product_name_snapshot"),
                     lines.length() > 1 ? "等共 " + lines.length() + " 件商品" : "",
-                    first.optLong("unit_price_cents_snapshot"), first.optInt("qty"), first.optLong("line_total_cents"), "");
+                    first.optLong("unit_price_cents_snapshot"), first.optInt("qty"), "");
         }
 
         LinearLayout typeCard = a.card();

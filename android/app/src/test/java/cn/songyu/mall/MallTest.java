@@ -45,7 +45,7 @@ public class MallTest {
         bitmap.eraseColor(0xfffaf9f5);
         view.draw(new android.graphics.Canvas(bitmap));
         var dir = java.nio.file.Path.of(System.getenv().getOrDefault("TEMP", System.getProperty("java.io.tmpdir")),
-                name.startsWith("p4_") ? "songyu-p4-screenshots" : "songyu-legacy-screenshots");
+                name.startsWith("p5_") ? "songyu-p5-screenshots" : name.startsWith("p4_") ? "songyu-p4-screenshots" : "songyu-legacy-screenshots");
         var file = dir.resolve(name + ".png");
         java.nio.file.Files.createDirectories(file.getParent());
         try (var out = new java.io.FileOutputStream(file.toFile())) {
@@ -166,10 +166,30 @@ public class MallTest {
             assertFalse(Phase2TestSupport.containsText(activity.root, "Service Unavailable"));
             assertFalse(Phase2TestSupport.containsText(activity.root, "Exception"));
             screenshot(activity.root, "p4_debug_env_probe_503");
+            assertEquals(" · <1 ms", DebugEnvScreen.elapsed(999999));
+            assertEquals(" · 1 ms", DebugEnvScreen.elapsed(1000000));
+            for (String path : new String[]{"/healthz", "/readyz"}) {
+                ViewGroup row = (ViewGroup) find(activity.root, "GET " + path).getParent();
+                TextView value = (TextView) row.getChildAt(row.getChildCount() - 1);
+                assertEquals("tnum", value.getFontFeatureSettings());
+                assertEquals(android.graphics.Typeface.DEFAULT, value.getTypeface());
+                assertFalse(value.getText().toString().contains(" · 0 ms"));
+            }
+            // Exercise the sub-millisecond presentation independently of host scheduling.
+            activity.page.removeAllViews();
+            activity.root.removeViewAt(activity.root.getChildCount() - 1);
+            activity.root.removeViewAt(activity.root.getChildCount() - 1);
+            DebugEnvScreen probe = new DebugEnvScreen(activity);
+            probe.render();
+            type(activity.root, "服务地址", base + "/probe");
+            probe.complete(0, "", 510000);
+            probe.complete(1, "503", 870000);
+            assertNotNull(find(activity.root, "失败 · 503 · <1 ms"));
+            screenshot(activity.root, "p5_fix_debug_probe_503");
             type(activity.root, "服务地址", base);
             for (String action : new String[]{"保存并生效", "恢复默认"}) {
                 activity.bearer = activity.conversation = activity.ticketToken = "private";
-                activity.cart.put("P-01", 1);
+                activity.cart.rows.put("sku_P-01_default", json("qty", 1));
                 activity.order = json("order_no", "1234");
                 activity.orders.put(activity.order);
                 activity.p2.payRequestId = "key";
@@ -180,7 +200,7 @@ public class MallTest {
                 assertNull(activity.order);
                 assertEquals(0, activity.orders.length());
                 assertTrue(activity.api.bearer.isEmpty() && activity.ticketToken.isEmpty() && activity.conversation.isEmpty());
-                assertTrue(activity.p2.payRequestId.isEmpty() && activity.cart.isEmpty());
+                assertTrue(activity.p2.payRequestId.isEmpty() && activity.cart.rows.isEmpty());
                 for (String key : new String[]{"session", ":access", ":cart:P-01", ":request"}) assertFalse(activity.prefs.contains(key));
                 assertTrue(org.robolectric.shadows.ShadowToast.getTextOfLatestToast().contains("请重新登录"));
                 if (action.equals("保存并生效")) {
@@ -503,7 +523,7 @@ public class MallTest {
 
         @Override JSONObject call(String method, String path, JSONObject body, String token) throws java.io.IOException {
             if (path.endsWith("/payment")) return json("order_status", "PENDING_PAYMENT", "available_channels",
-                    new org.json.JSONArray().put(json("provider", "WECHAT_PAY", "enabled", true))
+                    new org.json.JSONArray().put(json("provider", "WECHAT_PAY", "enabled", true, "recommended", true))
                             .put(json("provider", "ALIPAY", "enabled", true)));
             if (path.endsWith("/payment-intents")) {
                 String provider = body.optString("provider");
@@ -558,6 +578,11 @@ public class MallTest {
             click(a.root, "微信支付 ¥89.00");
             await(() -> a.p2.awaitingReturn);
             screenshot(a.root, "p4_checkout_launching");
+            assertNotNull(find(a.root, "正在拉起微信支付…"));
+            assertNotNull(find(a.root, "推荐"));
+            assertEquals(.6f, a.root.findViewWithTag("channel").getAlpha(), .01f);
+            assertFalse(a.root.findViewWithTag("channel").isClickable());
+            screenshot(a.root, "p5_fix_checkout_launching");
             long returned = android.os.SystemClock.uptimeMillis();
             controller.pause().resume();
             var clock = shadowOf(Looper.getMainLooper());
@@ -586,6 +611,9 @@ public class MallTest {
             assertNull(find(a.root, "支付成功"));
             assertTrue(Phase2TestSupport.containsText(a.root, "原路退回"));
             screenshot(a.root, "p4_checkout_timeout");
+            View clockIcon = find(a.root, "支付超时");
+            assertEquals(a.dp(22), clockIcon.getWidth() - 2 * clockIcon.getPaddingLeft());
+            screenshot(a.root, "p5_fix_checkout_timeout");
             a.p2.payResult = null;
             a.p2.payOutcome = "PENDING";
             a.p2.rechecks = 2;
@@ -655,6 +683,12 @@ public class MallTest {
                 assertNotNull(find(a.root, "商家已发货，交由顺丰速运揽收"));
                 if (live) assertNotNull(find(a.root, "2026-12-30 14:32:00"));
                 if (live || fallback) screenshot(a.root, "p4_logistics_" + (live ? "realtime" : "fallback"));
+                if (fallback) {
+                    TextView copy = (TextView) find(a.root, "包裹正常配送中，可稍后重试或复制运单号核对");
+                    assertNotNull(copy);
+                    assertTrue(copy.getText().length() - copy.getLayout().getLineStart(copy.getLineCount() - 1) > 2);
+                    screenshot(a.root, "p5_fix_logistics_fallback");
+                }
                 click(a.root, fallback ? "重试" : "刷新");
                 assertNotNull(find(a.root, badge));
                 await(() -> !a.reading);
@@ -700,13 +734,14 @@ public class MallTest {
         type(a.root, "密码", "Test12345");
         if (register) type(a.root, "确认密码", "Test12345");
         click(a.root, register ? "提交注册并登录" : "提交登录");
-        await(() -> a.user != null && !a.reading && !a.loading);
+        await(() -> a.user != null && !a.reading && !a.loading && !a.cart.pending);
     }
 
     private static void checkout(MainActivity a, String phone) throws Exception {
         await(() -> !a.loading);
         assertFalse(a.offline);
         click(a.root, "加入购物车 晨雾保温杯");
+        await(() -> !a.cart.pending);
         click(a.root, "购物车 1");
         click(a.root, "去结算");
         account(a, phone, true);
@@ -745,9 +780,9 @@ public class MallTest {
             screenshot(a.root, "login");
             account(a, phone, false);
             assertEquals(CHECKOUT, a.screen);
-            assertEquals(Integer.valueOf(1), a.cart.get("P-01"));
+            assertEquals(Integer.valueOf(1), a.cart.rows.get("sku_P-01_default").opt("qty"));
             assertEquals(before, a.checkoutBody().getString("client_request_id"));
-            a.change("P-01", 2);
+            a.cart.rows.put("sku_P-01_default", ShoppingCart.item(a.products.get("P-01"), null, 2));
             String after = a.checkoutBody().getString("client_request_id");
             assertNotEquals(before, after);
             a.selectAddress(json("id", "different"));
@@ -759,9 +794,14 @@ public class MallTest {
         try (var controller = start()) {
             MainActivity a = controller.get();
             await(() -> !a.loading);
+            assertTrue(a.hasNext);
+            screenshot(a.root, "page-one");
+            a.scroll.scrollTo(0, a.page.getHeight());
+            await(() -> !a.loading && !a.hasNext);
             assertEquals(11, a.products.size());
+            assertNotNull(find(a.root, "已展示全部商品"));
             assertNotNull(find(a.root, "仅剩 3 件"));
-            assertNotNull(find(a.root, "暂无商品图"));
+            assertNotNull(find(a.root, "松屿好物"));
             assertNotNull(find(a.root, "已售罄"));
             assertFalse(find(a.root, "加入购物车 测试商品11").isEnabled());
             click(a.root, "测试商品11");
@@ -770,17 +810,17 @@ public class MallTest {
             a.onBackPressed();
             checkout(a, "13800000002");
             String key = a.checkoutBody().getString("client_request_id");
-            a.products.get("P-01").put("price_cents", 7001);
+            a.cart.rows.get("sku_P-01_default").put("unit_price_cents", 7001);
             a.render();
             click(a.root, "提交订单（待支付）");
             await(() -> !a.placing);
             assertEquals("商品价格已更新", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
-            assertEquals(8900, a.price("P-01"));
+            assertEquals(8900, a.cart.rows.get("sku_P-01_default").optLong("unit_price_cents"));
             assertNotNull(find(a.root, "¥89.00"));
             assertEquals(key, a.checkoutBody().getString("client_request_id"));
             positive();
-            a.change("P-01", 99);
-            a.products.get("P-01").put("stock_qty", 99);
+            a.cart.rows.put("sku_P-01_default", ShoppingCart.item(a.products.get("P-01"), null, 99));
+            a.cart.rows.get("sku_P-01_default").put("stock_qty", 99);
             a.render();
             click(a.root, "提交订单（待支付）");
             await(() -> !a.placing);
@@ -804,7 +844,7 @@ public class MallTest {
             assertEquals(CHECKOUT, a.screen);
             await(() -> !a.placing && !a.loading);
             assertEquals(ORDER, a.screen);
-            assertTrue(a.cart.isEmpty());
+            assertTrue(a.cart.rows.isEmpty());
             assertFalse(a.order.getBoolean("idempotent_replay"));
             assertNotNull(find(a.root, "待支付"));
             assertNotNull(find(a.root, "浙江省 杭州市 西湖区 松屿路 12 号"));
@@ -929,14 +969,16 @@ public class MallTest {
             positive();
             await(() -> a.user == null && !a.loading);
             assertNull(a.selected);
-            assertTrue(a.addresses.isEmpty() && a.cart.isEmpty());
+            assertTrue(a.addresses.isEmpty() && a.cart.rows.isEmpty());
             assertFalse(a.prefs.contains("session"));
             assertFalse(a.prefs.getAll().toString().contains("松屿路"));
             assertFalse(a.prefs.getAll().toString().contains(phone));
             assertFalse(a.prefs.getAll().toString().contains("林知夏"));
             click(a.root, "登录");
             account(a, phone, false);
+            await(() -> !a.cart.pending);
             click(a.root, "购物车 1");
+            await(() -> !a.cart.pending);
             click(a.root, "去结算");
             await(() -> !a.reading);
             JSONObject after = a.checkoutBody();
@@ -1010,26 +1052,26 @@ public class MallTest {
             } finally { conn.disconnect(); }
             await(() -> !a.loading);
             assertFalse(a.offline);
-            assertTrue(a.cart.isEmpty());
+            assertTrue(a.cart.rows.isEmpty());
             assertEquals("", a.addressId);
             assertNull(a.selected);
             // Compare identical inputs without publishing a product in the empty branch.
             a.products.put("P-01", product);
-            a.change("P-01", 1);
+            a.cart.rows.put("sku_P-01_default", ShoppingCart.item(a.products.get("P-01"), null, 1));
             a.selectAddress(address);
             assertNotEquals(original, a.checkoutBody().getString("client_request_id"));
             a.openStore("");
             await(() -> !a.loading);
-            assertEquals(Integer.valueOf(1), a.cart.get("P-01"));
+            assertEquals(Integer.valueOf(1), a.cart.rows.get("sku_P-01_default").opt("qty"));
             assertEquals(address.getString("id"), a.addressId);
             a.selectAddress(address);
-            a.change("P-01", 1);
+            a.cart.rows.put("sku_P-01_default", ShoppingCart.item(a.products.get("P-01"), null, 1));
             assertEquals(original, a.checkoutBody().getString("client_request_id"));
-            a.change("P-01", 0);
-            a.change("P-02", 1);
+            a.cart.rows.clear();
+            a.cart.rows.put("sku_P-02_default", ShoppingCart.item(a.products.get("P-02"), null, 1));
             String replaced = a.checkoutBody().getString("client_request_id");
             assertNotEquals(original, replaced);
-            a.change("P-02", 2);
+            a.cart.rows.put("sku_P-02_default", ShoppingCart.item(a.products.get("P-02"), null, 2));
             String increased = a.checkoutBody().getString("client_request_id");
             assertNotEquals(replaced, increased);
             a.selectAddress(new JSONObject(address.toString()).put("id", "different"));
@@ -1128,10 +1170,10 @@ public class MallTest {
             click(restored.root, "退出登录");
             positive();
             await(() -> restored.user == null && !restored.loading);
-            assertTrue(restored.cart.isEmpty());
+            assertTrue(restored.cart.rows.isEmpty());
             click(restored.root, "登录");
             account(restored, "13800000008", true);
-            assertTrue(restored.cart.isEmpty());
+            assertTrue(restored.cart.rows.isEmpty());
             click(restored.root, "订单");
             await(() -> !restored.reading);
             assertEquals(0, restored.orders.length());
@@ -1140,7 +1182,7 @@ public class MallTest {
             await(() -> !restored.reading);
             assertTrue(restored.addresses.isEmpty());
             assertEquals("", restored.addressId);
-            restored.change("P-01", 1);
+            restored.cart.rows.put("sku_P-01_default", ShoppingCart.item(restored.products.get("P-01"), null, 1));
             restored.selectAddress(json("id", originalAddress));
             assertNotEquals(request, restored.checkoutBody().getString("client_request_id"));
         }
@@ -1164,7 +1206,9 @@ public class MallTest {
             screenshot(a.root, "chat");
             click(a.root, "商城");
             click(a.root, "加入购物车 晨雾保温杯");
+            await(() -> !a.cart.pending);
             click(a.root, "加入购物车 林间帆布包");
+            await(() -> !a.cart.pending);
             click(a.root, "购物车 2");
             assertNotNull(find(a.root, "合计  ¥158.00"));
             screenshot(a.root, "cart");
@@ -1360,6 +1404,7 @@ public class MallTest {
         await(() -> !a.loading);
         assertFalse(a.offline);
         click(a.root, "加入购物车 " + product);
+        await(() -> !a.cart.pending);
         click(a.root, "购物车 1");
         click(a.root, "去结算");
         account(a, phone, true);
@@ -1611,7 +1656,9 @@ public class MallTest {
             a.go(0);
             await(() -> !a.loading);
             click(a.root, "加入购物车 林间帆布包");
+            await(() -> !a.cart.pending);
             click(a.root, "购物车 1");
+            await(() -> !a.cart.pending);
             click(a.root, "去结算");
             await(() -> !a.reading && CHECKOUT.equals(a.screen));
             click(a.root, "提交订单（待支付）");
@@ -1634,4 +1681,289 @@ public class MallTest {
             assertTrue(Phase2TestSupport.containsText(a.root, "商家已驳回本次申请，原因：商品已备货完成请核实"));
         }
     }
+
+    private static final String ADMIN_PRODUCTS = "/admin/api/stores/default/products/";
+
+    private static JSONObject variation(String size, String style, int price, int stock) {
+        return json("spec_name", size + " · " + style, "spec_attrs", json("容量", size, "包装", style),
+                "price_cents", price, "stock_qty", stock);
+    }
+
+    private static JSONObject product(String code, String title, String group, int qty, String token,
+                                      org.json.JSONArray variations) throws Exception {
+        JSONObject body = json("name", title, "category", group, "price_cents", 6900, "stock_qty", qty,
+                "summary", "轻盈随行，留住日常的温度。", "status", "ACTIVE");
+        if (variations != null) body.put("skus", variations);
+        return Phase2TestSupport.adminCall("PUT", ADMIN_PRODUCTS + code, body, token);
+    }
+
+    private static String upload(MainActivity a, String token, String code, int resource) throws Exception {
+        var bitmap = android.graphics.Bitmap.createBitmap(1200, 1200, android.graphics.Bitmap.Config.ARGB_8888);
+        var art = a.getDrawable(resource);
+        art.setBounds(0, 0, 1200, 1200);
+        art.draw(new android.graphics.Canvas(bitmap));
+        var conn = (HttpURLConnection) new URL(a.api.baseUrl + ADMIN_PRODUCTS + code + "/images").openConnection();
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=SY5");
+        conn.setDoOutput(true);
+        try {
+            try (var out = conn.getOutputStream()) {
+                out.write(("--SY5\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.png\"\r\n"
+                        + "Content-Type: image/png\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
+                out.write("\r\n--SY5--\r\n".getBytes(StandardCharsets.UTF_8));
+            }
+            assertEquals(201, conn.getResponseCode());
+            try (var in = conn.getInputStream()) {
+                return new JSONObject(new String(in.readAllBytes(), StandardCharsets.UTF_8)).getJSONObject("image").getString("url");
+            }
+        } finally { conn.disconnect(); }
+    }
+
+    private static void imagesReady(MainActivity a) throws Exception {
+        var latch = new java.util.concurrent.CountDownLatch(2);
+        for (int i = 0; i < 2; i++) a.photos.downloads.execute(() -> {
+            latch.countDown();
+            try { latch.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        assertTrue(latch.await(10, java.util.concurrent.TimeUnit.SECONDS));
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    @Test public void acP5ImageLruAndSingleGallery() throws Exception {
+        try (var controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            var cache = new java.io.File(a.getCacheDir(), "products");
+            cache.mkdirs();
+            var old = new java.io.File(cache, "old");
+            var recent = new java.io.File(cache, "recent");
+            try (var file = new java.io.RandomAccessFile(old, "rw")) { file.setLength(Photos.LIMIT); }
+            old.setLastModified(1000);
+            try (var file = new java.io.RandomAccessFile(recent, "rw")) { file.setLength(1); }
+            Photos.trim(cache);
+            assertFalse(old.exists());
+            assertTrue(recent.exists());
+            a.photos.clear();
+            imagesReady(a);
+            assertFalse(recent.exists());
+            a.offline = false;
+            a.prefs.edit().putInt(":cart:one", 2).apply();
+            a.cart.migrate(new org.json.JSONArray().put(json("code", "one", "default_sku_id", "s1",
+                    "name", "单图", "price_cents", 100, "stock_qty", 3)));
+            assertFalse(a.prefs.contains(":cart:one"));
+            assertEquals(2, a.cart.rows.get("s1").getInt("qty"));
+            a.cart.select("s1", false);
+            a.cart.restore();
+            assertTrue(a.cart.selected().isEmpty());
+            a.products.put("one", json("code", "one", "name", "单图", "stock_qty", 1,
+                    "skus", new org.json.JSONArray().put(json("spec_name", "简装", "stock_qty", 1, "sku_id", "s1"))));
+            a.detail = "one";
+            a.show(PRODUCT);
+            assertNull(find(a.root, "1/1"));
+            click(a.root, "已选");
+            assertNotNull(find(a.root, "规格"));
+            assertFalse(find(a.sheet.overlay.getChildAt(2), "+").isEnabled());
+            a.onBackPressed();
+            assertNull(a.sheet);
+        }
+    }
+
+    @Test public void acP5CatalogCartAndSkuSnapshot() throws Exception {
+        try (var controller = start()) {
+            MainActivity a = controller.get();
+            await(() -> !a.loading);
+            String token = Phase2TestSupport.adminLogin();
+            String image = upload(a, token, "P-08", R.drawable.cup);
+            for (int i = 0; i < 3; i++) upload(a, token, "P-08", R.drawable.cup);
+            upload(a, token, "P-09", R.drawable.tote);
+            var skus = new org.json.JSONArray()
+                    .put(variation("350ml", "简装", 6900, 12).put("is_default", true).put("image_url", "/missing.png"))
+                    .put(variation("500ml", "礼盒装", 8900, 3))
+                    .put(variation("750ml", "简装", 9900, 0));
+            product("P-08", "山岚随行保温杯", "随行好物", 15, token, skus);
+            product("P-09", "松林棉麻手提袋", "随行好物", 7, token, null);
+            a.refresh();
+            await(() -> !a.loading);
+            click(a.root, "随行好物");
+            await(() -> !a.loading);
+            assertEquals(2, a.products.size());
+            click(a.root, "价格");
+            await(() -> !a.loading);
+            assertEquals("price_asc", a.sort);
+            imagesReady(a);
+            screenshot(a.root, "p5_home_catalog");
+            click(a.root, "价格");
+            await(() -> !a.loading);
+            assertEquals("price_desc", a.sort);
+            EditText search = (EditText) find(a.root, "搜索商品名称或规格");
+            search.setText("礼盒装");
+            search.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+            await(() -> !a.loading);
+            assertEquals(1, a.products.size());
+            click(a.root, "×");
+            await(() -> !a.loading);
+            assertEquals(2, a.products.size());
+            search = (EditText) find(a.root, "搜索商品名称或规格");
+            search.setText("竹编茶席");
+            search.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+            await(() -> !a.loading);
+            assertNotNull(find(a.root, "未找到符合条件的商品"));
+            screenshot(a.root, "p5_home_empty");
+            click(a.root, "重置筛选");
+            await(() -> !a.loading);
+            assertEquals("default", a.sort);
+            assertEquals("", a.filter + a.category);
+            click(a.root, "随行好物");
+            await(() -> !a.loading);
+            click(a.root, "山岚随行保温杯");
+            await(() -> a.products.get("P-08").has("skus"));
+            imagesReady(a);
+            assertNotNull(find(a.root, "1/4"));
+            screenshot(a.root, "p5_detail_gallery");
+            click(a.root, "已选");
+            click(a.root, "500ml");
+            assertNotNull(find(a.root, "仅剩 3 件"));
+            assertFalse(find(a.root, "750ml  缺货").isEnabled());
+            String sku = a.chosen.getString("sku_id");
+            View sheet = a.sheet.overlay.getChildAt(2);
+            click(sheet, "+");
+            imagesReady(a);
+            screenshot(a.root, "p5_sku_sheet");
+            click(a.sheet.overlay.getChildAt(2), "加入购物车");
+            a.onBackPressed();
+            click(a.root, "加入购物车 松林棉麻手提袋");
+            await(() -> !a.cart.pending);
+            a.go(1);
+            imagesReady(a);
+            screenshot(a.root, "p5_cart_guest");
+            assertEquals(3, a.cart.count());
+            product("P-09", "松林棉麻手提袋", "随行好物", 0, token, null);
+            click(a.root, "登录以跨设备同步购物车");
+            account(a, "13800000051", true);
+            assertFalse(a.prefs.contains(":guest"));
+            assertFalse(a.prefs.contains(a.scope() + ":merging"));
+            assertTrue(a.cart.warning);
+            assertEquals(1, a.cart.invalid.length());
+            assertEquals(17800, a.cart.total());
+            String url = ADMIN_PRODUCTS + "P-08/skus/" + sku;
+            Phase2TestSupport.adminCall("PUT", url, variation("500ml", "礼盒装", 8900, 1), token);
+            click(a.root, "刷新");
+            await(() -> !a.cart.pending);
+            assertEquals(2, a.cart.rows.get(sku).getInt("qty"));
+            assertFalse(find(a.root, "去结算").isEnabled());
+            imagesReady(a);
+            screenshot(a.root, "p5_cart_cloud_merged");
+            click(a.root, "调至 1 件");
+            await(() -> !a.cart.pending);
+            click(a.root, "×");
+            click(a.root, "一键清理");
+            assertEquals("确认清空全部失效商品？", shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle());
+            positive();
+            await(() -> !a.cart.pending);
+            assertNull(find(a.root, "一键清理"));
+            assertEquals(8900, a.cart.total());
+            imagesReady(a);
+            screenshot(a.root, "p5_cart_invalid_cleared");
+            // Desktop HttpURLConnection rejects PATCH. Send the Android request over the isolated loopback socket.
+            Api original = a.api;
+            a.api = new Api(a.bearer, "", original.baseUrl) {
+                @Override JSONObject call(String method, String path, JSONObject body, String credential)
+                        throws java.io.IOException, org.json.JSONException {
+                    if (!method.equals("PATCH")) return super.call(method, path, body, credential);
+                    try (var socket = new java.net.Socket("127.0.0.1", new URL(baseUrl).getPort())) {
+                        socket.setSoTimeout(5000);
+                        byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                        var out = socket.getOutputStream();
+                        out.write(("PATCH " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + bearer
+                                + "\r\nContent-Type: application/json\r\nContent-Length: " + bytes.length
+                                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                        out.write(bytes);
+                        String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        if (!response.startsWith("HTTP/1.1 200")) throw new java.io.IOException();
+                        return super.call("GET", shop + "/cart", null, "");
+                    }
+                }
+            };
+            click(a.root, "切换全选");
+            await(() -> !a.cart.pending);
+            assertEquals(0, a.cart.total());
+            click(a.root, "选择 500ml · 礼盒装");
+            await(() -> !a.cart.pending);
+            assertEquals(8900, a.cart.total());
+            a.api = original;
+            click(a.root, "删");
+            await(() -> !a.cart.pending);
+            assertEquals(0, a.cart.count());
+            a.go(0);
+            click(a.root, "选规格");
+            await(() -> a.sheet != null);
+            click(a.root, "500ml");
+            click(a.sheet.overlay.getChildAt(2), "加入购物车");
+            await(() -> !a.cart.pending);
+            assertEquals(1, a.cart.count());
+            String small = a.products.get("P-08").getString("default_sku_id");
+            a.api.call("PUT", a.api.shop + "/cart/items/" + small, json("qty", 1), "");
+            a.go(1);
+            await(() -> !a.cart.pending);
+            click(a.root, "去结算");
+            await(() -> !a.reading);
+            click(a.root, "选择收货地址");
+            await(() -> !a.reading);
+            click(a.root, "新增收货地址");
+            type(a.root, "收货人", "林知夏");
+            type(a.root, "手机号", "13800000051");
+            type(a.root, "省份", "浙江省");
+            type(a.root, "城市", "杭州市");
+            type(a.root, "区县", "西湖区");
+            type(a.root, "详细地址", "松屿路 12 号");
+            click(a.root, "保存地址");
+            await(() -> !a.busy && !a.reading);
+            var ordered = a.checkoutBody().getJSONArray("items");
+            assertEquals(2, ordered.length());
+            int index = ordered.getJSONObject(0).getString("sku_id").equals(sku) ? 0 : 1;
+            assertEquals(sku, ordered.getJSONObject(index).getString("sku_id"));
+            assertEquals(small, ordered.getJSONObject(1 - index).getString("sku_id"));
+            click(a.root, "提交订单（待支付）");
+            await(() -> !a.placing && !a.loading);
+            var lines = a.order.getJSONArray("items");
+            assertEquals(2, lines.length());
+            JSONObject line = lines.getJSONObject(lines.getJSONObject(0).getString("sku_id").equals(sku) ? 0 : 1);
+            assertEquals(sku, line.getString("sku_id"));
+            assertEquals(image, line.getString("sku_image_snapshot"));
+            assertEquals("500ml · 礼盒装", line.getString("sku_name_snapshot"));
+            imagesReady(a);
+            screenshot(a.root, "p5_order_sku_snapshot");
+            a.go(0);
+            click(a.root, "山岚随行保温杯");
+            await(() -> a.products.get("P-08").has("skus"));
+            var options = a.products.get("P-08").getJSONArray("skus");
+            for (int i = 0; i < options.length(); i++) options.getJSONObject(i).put("stock_qty", 0);
+            click(a.root, "已选");
+            imagesReady(a);
+            screenshot(a.root, "p5_sku_sheet_soldout");
+            assertNull(find(a.sheet.overlay.getChildAt(2), "立即购买"));
+            a.onBackPressed();
+            a.onBackPressed();
+            a.products.get("P-08").put("primary_image_url", "/missing.png");
+            assertEquals(0xffefefe9, fill(a.photos.view("/missing.png", 173, false, 16)));
+            a.render();
+            imagesReady(a);
+            assertTrue(find(a.root, "松屿好物").isShown());
+            assertNotNull(find(a.root, "已售罄"));
+            screenshot(a.root, "p5_home_states");
+            var bitmap = a.photos.fetch(a.api.baseUrl, image, 100, Photos.generation);
+            assertTrue(bitmap.getWidth() < 200);
+            assertSame(bitmap, a.photos.fetch(a.api.baseUrl, image, 100, Photos.generation));
+            a.photos.cache.evictAll();
+            var disk = new java.io.File(a.getCacheDir(), "products");
+            assertTrue(java.util.Arrays.stream(disk.listFiles()).anyMatch(f -> f.getName().matches("[0-9a-f]{64}") && f.length() > 0));
+            var uploaded = a.products.get("P-08").getJSONArray("images").getJSONObject(0);
+            Phase2TestSupport.adminCall("DELETE", ADMIN_PRODUCTS + "P-08/images/" + uploaded.getString("id"), null, token);
+            // The source is now gone, so only the disk tier can return this image.
+            assertEquals(bitmap.getWidth(), a.photos.fetch(a.api.baseUrl, image, 100, Photos.generation).getWidth());
+        }
+    }
+
 }

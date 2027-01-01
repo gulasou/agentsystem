@@ -90,7 +90,7 @@ final class LogisticsScreen {
         a.outline(bar, AMBER, 0xfff0d5a8, 14);
         bar.setPadding(a.dp(14), a.dp(11), a.dp(14), a.dp(11));
         text.addView(a.label("实时轨迹暂不可用，当前展示本地发货节点", 12, WARN, true));
-        text.addView(a.label("包裹正在正常配送中，可稍后点击重试或复制运单号自行核对", 11, 0xff6b4a1a, false));
+        text.addView(a.label("包裹正常配送中，可稍后重试或复制运单号核对", 11, 0xff6b4a1a, false));
         a.flex(bar, text);
         a.gap(bar, 8);
         TextView retry = Phase2Ui.badge(a, "重试", WHITE, HOLD_BORDER, WARN);

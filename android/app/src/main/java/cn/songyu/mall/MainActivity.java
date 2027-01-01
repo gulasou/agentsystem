@@ -42,7 +42,14 @@ public class MainActivity extends Activity {
     final ExecutorService network = Executors.newFixedThreadPool(2);
     final Handler handler = new Handler(Looper.getMainLooper());
     final Map<String, JSONObject> products = new LinkedHashMap<>();
-    final Map<String, Integer> cart = new TreeMap<>();
+    final ShoppingCart cart = new ShoppingCart(this);
+    final List<String> categories = new ArrayList<>();
+    String category = "", sort = "default";
+    int catalogPage, queryId;
+    boolean hasNext, pageFailed;
+    SkuSheet sheet;
+    JSONObject chosen;
+    int units = 1;
     final List<JSONObject> messages = new ArrayList<>();
     SharedPreferences prefs;
     Api api;
@@ -103,26 +110,27 @@ public class MainActivity extends Activity {
     String scope() { return api.store + (user == null ? "" : ":" + user.optString("id")); }
 
     void restoreCart() {
-        cart.clear();
-        String prefix = scope() + ":cart:";
-        for (String key : prefs.getAll().keySet())
-            if (key.startsWith(prefix)) cart.put(key.substring(prefix.length()), prefs.getInt(key, 0));
+        cart.restore();
         addressId = prefs.getString(scope() + ":address", prefs.getString(scope() + ":request:address", ""));
         changed.clear();
     }
 
     void openStore(String store) {
         String base = ServiceUrl.SWITCH ? prefs.getString(ServiceUrl.KEY, BuildConfig.API_BASE_URL) : BuildConfig.API_BASE_URL;
+        boolean switched = api != null && !api.baseUrl.equals(base);
         api = new Api(bearer, store, base);
         prefs.edit().putString("store", store).apply();
         name = store.isEmpty() ? "松屿生活" : "店铺";
-        resetPrivate();
+        resetPrivate(switched);
         restoreCart();
         products.clear();
         tab = 0;
         offline = true;
         detail = null;
-        filter = screen = "";
+        filter = category = screen = "";
+        sort = "default";
+        categories.clear();
+        hasNext = pageFailed = false;
         ticketId = prefs.getString(scope() + ":ticket", null);
         ticketToken = prefs.getString(scope() + ":access", "");
         if (store.isEmpty()) {
@@ -139,7 +147,11 @@ public class MainActivity extends Activity {
         preview(false);
     }
 
-    void resetPrivate() {
+    void resetPrivate(boolean switched) {
+        if (switched) photos.clear();
+        sheet = null;
+        chosen = null;
+        units = 1;
         if (claimPrompt != null) claimPrompt.dismiss();
         if (tick != null) handler.removeCallbacks(tick);
         tick = null;
@@ -170,7 +182,7 @@ public class MainActivity extends Activity {
         edit.apply();
         user = null;
         bearer = "";
-        resetPrivate();
+        resetPrivate(false);
     }
 
     void request(String path, JSONObject body, Consumer<JSONObject> done, Consumer<Api.Failure> failed) {
@@ -214,7 +226,7 @@ public class MainActivity extends Activity {
         else issue.banner(this, retry);
     }
 
-    // Accumulate small address books and the local searchable catalog before replacing the current view.
+    // Accumulate small address books before replacing the current view.
     void pages(String path, int number, List<JSONObject> rows, Consumer<List<JSONObject>> done,
                Consumer<Api.Failure> failed) {
         request(path + "?page=" + number + "&page_size=10", null, data -> {
@@ -228,35 +240,66 @@ public class MainActivity extends Activity {
 
     void refresh() {
         if (loading || placing) return;
+        if (!offline && tab == 1 && user != null) { cart.sync(this::render); return; }
         loading = true;
-        Consumer<Api.Failure> failed = e -> {
-            loading = false;
+        int id = ++queryId;
+        request("/mall", null, data -> {
+            if (id != queryId) return;
+            name = data.optString("name");
+            if (user == null) cart.migrate(data.optJSONArray("products"));
+            if (user != null) cart.sync(() -> catalog(1));
+            else catalog(1);
+        }, e -> {
+            if (id != queryId) return;
             offline = true;
+            loading = false;
             if (screen.isEmpty() || screen.equals(PRODUCT)) {
                 render();
                 error(e, this::refresh);
             }
-        };
-        request("/mall", null, data -> {
-            name = data.optString("name");
-            Map<String, JSONObject> specs = new HashMap<>();
-            JSONArray items = data.optJSONArray("products");
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject item = items.optJSONObject(i);
-                specs.put(item.optString("code"), item.optJSONObject("specs"));
-            }
-            pages(api.shop + "/products", 1, new ArrayList<>(), rows -> {
-                loading = offline = false;
+        });
+    }
+
+    void catalog(int number) {
+        int id = ++queryId;
+        loading = true;
+        pageFailed = false;
+        String path = api.shop + "/products?page=" + number + "&page_size=10&sort=" + sort
+                + "&q=" + android.net.Uri.encode(filter) + "&category=" + android.net.Uri.encode(category);
+        request(path, null, data -> {
+            if (id != queryId) return;
+            loading = offline = false;
+            if (number == 1) {
                 products.clear();
-                for (JSONObject item : rows) {
-                    String sku = item.optString("code");
-                    put(item, "specs", specs.get(sku));
-                    products.put(sku, item);
-                }
-                if (screen.equals(PRODUCT) && !products.containsKey(detail)) { go(0); return; }
-                if (screen.isEmpty() || screen.equals(PRODUCT)) render();
-            }, failed);
-        }, failed);
+                categories.clear();
+                JSONArray groups = data.optJSONArray("categories");
+                for (int i = 0; groups != null && i < groups.length(); i++)
+                    categories.add(groups.optJSONObject(i).optString("name"));
+            }
+            JSONArray items = data.optJSONArray("items");
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject p = items.optJSONObject(i);
+                products.put(p.optString("code"), p);
+            }
+            catalogPage = number;
+            hasNext = data.optBoolean("has_more");
+
+            if (screen.isEmpty()) redraw(number > 1);
+        }, e -> {
+            if (id != queryId) return;
+            loading = false;
+            pageFailed = true;
+            catalogPage = number - 1;
+            if (number == 1) products.clear();
+            if (screen.isEmpty()) redraw(number > 1);
+        });
+    }
+
+    void redraw(boolean preserve) {
+        int y = preserve ? scroll.getScrollY() : 0;
+        render();
+        ScrollView current = scroll;
+        if (y > 0) current.post(() -> current.scrollTo(0, y));
     }
 
     static void put(JSONObject object, String key, Object value) {
@@ -354,10 +397,10 @@ public class MainActivity extends Activity {
     }
 
     LinearLayout bar() {
-        if (screen.equals(ADDR) || screen.equals(CHECKOUT) || screen.equals(ORDER)) divider(root, LINE);
+        divider(root, LINE);
         LinearLayout bar = box(true, 12);
         bar.setBackgroundColor(WHITE);
-        root.addView(bar, MATCH_PARENT, WRAP_CONTENT);
+        root.addView(bar, MATCH_PARENT, dp(68));
         return bar;
     }
 
@@ -409,10 +452,15 @@ public class MainActivity extends Activity {
         return v;
     }
 
-    long price(String sku) { return products.get(sku).optLong("price_cents"); }
+    void startingPrice(TextView price) {
+        var suffix = new android.text.SpannableString(" 起");
+        suffix.setSpan(new android.text.style.AbsoluteSizeSpan(11, true), 0, 2, 0);
+        suffix.setSpan(new android.text.style.ForegroundColorSpan(MUTED), 0, 2, 0);
+        price.append(suffix);
+    }
 
-    int stock(String sku) {
-        JSONObject p = products.get(sku);
+    int stock(String code) {
+        JSONObject p = products.get(code);
         return p == null ? 0 : (int) Math.min(Integer.MAX_VALUE, p.optLong("stock_qty"));
     }
 
@@ -436,10 +484,11 @@ public class MainActivity extends Activity {
                 || screen.equals(CashierScreens.PAY_RESULT) || screen.equals(LogisticsScreen.LOGISTICS);
         LinearLayout top = box(true, 14);
         if (compact) top.setPadding(dp(16), 0, dp(16), 0);
-        root.addView(top, MATCH_PARENT, compact ? dp(56) : WRAP_CONTENT);
+        if (!screen.equals(PRODUCT)) root.addView(top, MATCH_PARENT, compact ? dp(56) : WRAP_CONTENT);
         if (!screen.isEmpty()) {
             TextView back = button("‹", false, this::onBackPressed);
             back.setContentDescription("返回");
+            back.setTag("back");
             back.setEnabled(!busy);
             back.setClickable(!busy);
             if (compact) {
@@ -501,10 +550,11 @@ public class MainActivity extends Activity {
                 card().addView(label(Phase2Tokens.errorMessage(problem), 15, RED, true));
                 page.addView(button("重新加载", true, retryPage));
             }
+        } else if (ServiceUrl.SWITCH && screen.equals(DebugEnvScreen.TITLE)) {
+            new DebugEnvScreen(this).render();
         } else switch (screen) {
             case LOGIN -> auth();
             case ACCOUNT -> account();
-            case DebugEnvScreen.TITLE -> { if (ServiceUrl.SWITCH) new DebugEnvScreen(this).render(); }
             case ADDR -> addressList();
             case EDIT -> addressForm();
             case PRODUCT -> details();
@@ -517,7 +567,7 @@ public class MainActivity extends Activity {
             case AfterSaleScreens.AFTER_SALE_DETAIL -> AfterSaleScreens.renderDetail(this);
             default -> {
                 if (tab == 0) home();
-                else if (tab == 1) basket();
+                else if (tab == 1) cart.render();
                 else if (tab == 2) history();
                 else chat(draft);
             }
@@ -527,7 +577,7 @@ public class MainActivity extends Activity {
         nav.setBackgroundColor(WHITE);
         for (int i = 0; i < TABS.length; i++) {
             int index = i;
-            int count = cart.values().stream().mapToInt(Integer::intValue).sum();
+            int count = cart.count();
             LinearLayout item = box(false, 5);
             item.setGravity(Gravity.CENTER);
             ImageView icon = new ImageView(this);
@@ -546,10 +596,13 @@ public class MainActivity extends Activity {
 
     void go(int index) {
         if (busy) return;
+        sheet = null;
+        cart.direct = null;
         tab = index;
         detail = null;
         choosing = false;
         show("");
+        if (tab == 1 && user != null) cart.sync(this::render);
         if (tab == 2 && user != null) { loadOrders(1); preview(false); }
         if (tab == 3) poll();
     }
@@ -672,26 +725,28 @@ public class MainActivity extends Activity {
 
     void signedIn(JSONObject session) {
         boolean pick = choosing;
-        Map<String, Integer> guest = new TreeMap<>(cart);
         String store = api.store;
-        resetPrivate();
+        JSONObject direct = cart.direct;
+        resetPrivate(false);
         user = session.optJSONObject("customer");
         bearer = session.optString("access_token");
         api = new Api(bearer, store, api.baseUrl);
-        SharedPreferences.Editor edit = prefs.edit().putString("session", session.toString());
+        prefs.edit().putString("session", session.toString()).apply();
         restoreCart();
-        for (String sku : guest.keySet()) {
-            edit.remove(store + ":cart:" + sku);
-            change(sku, Math.min(99, guest.get(sku) + cart.getOrDefault(sku, 0)));
-        }
-        edit.apply();
+        cart.direct = direct;
         choosing = pick;
-        if ((resume.equals(CHECKOUT) || choosing) && cart.isEmpty()) go(1);
-        else if (resume.equals(CHECKOUT) || resume.equals(ADDR)) loadAddresses(resume);
-        else if (resume.equals(ACCOUNT)) show(ACCOUNT);
-        else go(tab);
-        if (offline) refresh();
-        preview(true);
+        reading = true;
+        render();
+        cart.sync(() -> {
+            reading = false;
+            if ((resume.equals(CHECKOUT) || choosing) && cart.selected().isEmpty()) go(1);
+            else if (resume.equals(CHECKOUT) || resume.equals(ADDR)) loadAddresses(resume);
+            else if (resume.equals(ACCOUNT)) show(ACCOUNT);
+            else if (tab == 1) show("");
+            else go(tab);
+            if (offline) refresh();
+            preview(true);
+        });
     }
 
     void account() {
@@ -1010,182 +1065,201 @@ public class MainActivity extends Activity {
             }).show();
     }
 
-    void home() {
-        if (api.store.isEmpty() && products.containsKey("P-01") && filter.isEmpty()) {
-            FrameLayout banner = new FrameLayout(this);
-            banner.addView(image(R.drawable.hills), MATCH_PARENT, MATCH_PARENT);
-            LinearLayout copy = box(false, 18);
-            copy.addView(label("松 屿  /  日 常 系 列", 11, GREEN, true));
-            copy.addView(label("山野随行", 26, INK, true));
-            gap(copy, 10);
-            copy.addView(button("查看单品  ›", true, () -> openProduct("P-01")), WRAP_CONTENT, WRAP_CONTENT);
-            banner.addView(copy);
-            page.addView(banner, MATCH_PARENT, dp(166));
-            gap(page, 16);
-        }
-        LinearLayout row = box(true, 0);
-        flex(row, label(filter.isEmpty() ? "店铺好物" : "搜索结果", 19, INK, true));
-        row.addView(button(filter.isEmpty() ? "搜索商品" : "显示全部", false, () -> {
-            if (!filter.isEmpty()) { filter = ""; render(); return; }
-            EditText query = new EditText(this);
-            query.setHint("输入商品名称");
-            new AlertDialog.Builder(this).setTitle("搜索本店").setView(query)
-                .setPositiveButton("搜索", (d,w) -> { filter = query.getText().toString().trim(); render(); })
-                .setNegativeButton("取消", null).show();
-        }));
-        page.addView(row);
-        int n = 0;
-        for (String sku : products.keySet()) {
-            JSONObject p = products.get(sku);
-            String title = p.optString("name");
-            if (!title.contains(filter)) continue;
-            if (n++ % 2 == 0) {
-                gap(page, 12);
-                row = box(true, 0);
-                row.setGravity(Gravity.TOP);
-                page.addView(row);
-            } else gap(row, 12);
-            LinearLayout card = box(false, 0);
-            round(card, WHITE, 16);
-            int size = (width() - 12) / 2;
-            int count = stock(sku);
-            boolean sold = !offline && count == 0;
-            card.addView(photos.view(p.optString("primary_image_url"), size, sold, 16), MATCH_PARENT, dp(size));
-            LinearLayout info = box(false, 10);
-            info.addView(label(title, 15, sold ? FAINT : INK, true));
-            if (count > 0 && count <= 5) info.addView(tag("仅剩 " + count + " 件", AMBER, WARN), WRAP_CONTENT, WRAP_CONTENT);
-            else info.addView(label(spec(p), 12, MUTED, false));
-            LinearLayout actions = box(true, 0);
-            if (offline) flex(actions, label(p.optJSONObject("specs").optString("售价"), 15, MUTED, false));
-            else flex(actions, amount(price(sku), 18, sold));
-            TextView add = action("＋", () -> add(sku), !sold && !offline);
-            add.setPadding(0, 0, 0, 0);
-            add.setContentDescription("加入购物车 " + title);
-            actions.addView(add, dp(36), dp(36));
-            info.addView(actions);
-            card.addView(info);
-            card.setOnClickListener(v -> openProduct(sku));
-            flex(row, card);
-        }
-        if (n % 2 == 1) { gap(row, 12); flex(row, new Space(this)); }
-        if (n == 0) page.addView(label(filter.isEmpty() ? "本店暂无上架商品" : "没有找到相关商品", 15, MUTED, false));
-        gap(page, 16);
-        LinearLayout help = box(true, 15);
-        round(help, LIGHT, 16);
-        help.addView(image(R.drawable.chat), dp(28), dp(28));
-        gap(help, 12);
-        LinearLayout copy = box(false, 0);
-        copy.addView(label("问问店铺客服", 16, GREEN, true));
-        copy.addView(label("商品参数、物流进度和售后政策", 13, MUTED, false));
-        flex(help, copy);
-        help.addView(label("›", 24, GREEN, true));
-        help.setOnClickListener(v -> go(3));
-        page.addView(help);
-    }
-
     int width() { return getResources().getConfiguration().screenWidthDp - 32; }
 
-    String spec(JSONObject p) {
-        JSONObject specs = p.optJSONObject("specs");
-        String unit = p.optString("unit_spec");
-        return !unit.isEmpty() ? unit : specs == null ? "" : specs.optString("颜色");
+    TextView chip(String text, int size, int color, int bg, int pad) {
+        TextView v = label(text, size, color, true);
+        v.setGravity(Gravity.CENTER);
+        v.setSingleLine();
+        v.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        v.setPadding(dp(pad), 0, dp(pad), 0);
+        round(v, bg, 24);
+        return v;
     }
 
-    void openProduct(String sku) {
-        detail = sku;
-        show(PRODUCT);
-        if (offline) return;
-        int current = navigation;
-        request(api.shop + "/products/" + android.net.Uri.encode(sku), null, data -> {
-            if (current != navigation) return;
-            put(data, "specs", products.get(sku).optJSONObject("specs"));
-            products.put(sku, data);
-            render();
-        }, e -> {
-            if (current != navigation) return;
-            if (e.status == 404) { products.remove(sku); go(0); }
-            error(e, () -> openProduct(sku));
+    void home() {
+        gap(page, 6);
+        LinearLayout search = box(true, 0);
+        search.setPadding(dp(14), 0, dp(14), 0);
+        outline(search, WHITE, LINE, 20);
+        search.addView(imageSearch(), dp(16), dp(16));
+        gap(search, 8);
+        EditText query = new EditText(this);
+        query.setHint("搜索商品名称或规格");
+        query.setContentDescription("搜索商品名称或规格");
+        query.setHintTextColor(FAINT);
+        query.setTextColor(INK);
+        query.setBackground(null);
+        query.setTextSize(13);
+        query.setSingleLine();
+        query.setFilters(new InputFilter[]{new InputFilter.LengthFilter(60)});
+        query.setText(filter);
+        query.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        query.setOnFocusChangeListener((v, focus) -> outline(search, WHITE, focus ? GREEN : LINE, 20));
+        query.setOnEditorActionListener((v, action, event) -> {
+            filter = query.getText().toString().trim();
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(v.getWindowToken(), 0);
+            catalog(1);
+            return true;
         });
-    }
-
-    void details() {
-        JSONObject p = products.get(detail);
-        String title = p.optString("name");
-        int size = Math.min(320, width());
-        List<String> urls = new ArrayList<>();
-        String primary = p.optString("primary_image_url");
-        if (!primary.isEmpty()) urls.add(primary);
-        JSONArray gallery = p.optJSONArray("gallery_urls");
-        if (gallery != null) for (int i = 0; i < gallery.length(); i++) {
-            String url = gallery.optString(i);
-            if (!url.isEmpty() && !urls.contains(url)) urls.add(url);
+        flex(search, query);
+        TextView clear = chip("×", 15, MUTED, 0xffeceee9, 0);
+        clear.setVisibility(filter.isEmpty() ? View.GONE : View.VISIBLE);
+        watch(query, text -> clear.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE));
+        clear.setOnClickListener(v -> { query.setText(""); filter = ""; catalog(1); });
+        search.addView(clear, dp(20), dp(20));
+        page.addView(search, MATCH_PARENT, dp(40));
+        gap(page, 10);
+        HorizontalScrollView strip = new HorizontalScrollView(this);
+        strip.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = box(true, 0);
+        strip.addView(chips);
+        List<String> groups = new ArrayList<>(categories);
+        groups.add(0, "");
+        for (String group : groups) {
+            boolean active = category.equals(group);
+            TextView v = chip(group.isEmpty() ? "全部" : group, 12, active ? WHITE : MUTED, active ? GREEN : WHITE, 14);
+            if (!active) { outline(v, WHITE, LINE, 16); v.setTypeface(Typeface.DEFAULT); }
+            else strip.post(() -> strip.scrollTo(Math.max(0, v.getLeft() - dp(60)), 0));
+            v.setOnClickListener(x -> { category = group; filter = query.getText().toString().trim(); catalog(1); });
+            chips.addView(v, WRAP_CONTENT, dp(32));
+            gap(chips, 8);
         }
-        if (urls.isEmpty()) urls.add("");
-        int count = stock(detail);
-        boolean sold = !offline && count == 0;
-        HorizontalScrollView carousel = new HorizontalScrollView(this);
-        carousel.setHorizontalScrollBarEnabled(false);
-        LinearLayout slides = box(true, 0);
-        carousel.addView(slides);
-        for (String url : urls) slides.addView(photos.view(url, size, sold, 12), dp(size), dp(size));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(size), dp(size));
-        params.gravity = Gravity.CENTER_HORIZONTAL;
-        page.addView(carousel, params);
-        if (urls.size() > 1) {
-            TextView position = label("1/" + urls.size(), 12, MUTED, false);
-            position.setGravity(Gravity.CENTER);
-            page.addView(position);
-            carousel.setOnScrollChangeListener((v,x,y,oldX,oldY) ->
-                    position.setText((1 + Math.round((float)x / dp(size))) + "/" + urls.size()));
-            carousel.setOnTouchListener((v, event) -> {
-                if (event.getAction() != android.view.MotionEvent.ACTION_UP) return false;
-                carousel.smoothScrollTo(Math.round((float) carousel.getScrollX() / dp(size)) * dp(size), 0);
-                return true;
+        page.addView(strip);
+        gap(page, 8);
+        LinearLayout sorts = box(true, 0);
+        String[] ids = {"default", sort.equals("price_asc") ? "price_desc" : "price_asc", "newest", "sales_desc"};
+        String[] names = {"综合", "价格", "最新", "销量"};
+        for (int i = 0; i < ids.length; i++) {
+            String id = ids[i];
+            boolean active = i == 1 ? sort.startsWith("price") : sort.equals(id);
+            TextView v = label(names[i], 13, active ? GREEN : MUTED, active);
+            if (i == 1) {
+                v.setContentDescription("价格");
+                var arrows = new android.text.SpannableString("价格 ▲▼");
+                arrows.setSpan(new android.text.style.RelativeSizeSpan(.7f), 3, 5, 0);
+                for (int n = 3; n < 5; n++) arrows.setSpan(new android.text.style.ForegroundColorSpan(
+                        sort.equals(n == 3 ? "price_asc" : "price_desc") ? GREEN : 0xffaeb7b3), n, n+1, 0);
+                v.setText(arrows);
+            }
+            v.setGravity(Gravity.CENTER);
+            v.setOnClickListener(x -> { sort = id; filter = query.getText().toString().trim(); catalog(1); });
+            flex(sorts, v);
+        }
+        page.addView(sorts, MATCH_PARENT, dp(36));
+        divider(page, 0xffeceee9);
+        LinearLayout row = null;
+        int i = 0;
+        for (JSONObject p : products.values()) {
+            if (i++ % 2 == 0) {
+                gap(page, 12);
+                row = box(true, 0);
+                page.addView(row);
+            } else gap(row, 12);
+            flex(row, productCard(p));
+        }
+        if (i % 2 == 1) { gap(row, 12); flex(row, new Space(this)); }
+        if (offline) return;
+        if (i == 0 && !pageFailed && !loading) {
+            gap(page, 16);
+            LinearLayout empty = card();
+            empty.setGravity(Gravity.CENTER_HORIZONTAL);
+            gap(empty, 12);
+            ImageView icon = imageSearch();
+            icon.setPadding(dp(14), dp(14), dp(14), dp(14));
+            round(icon, 0xfff2f1ec, 26);
+            empty.addView(icon, dp(52), dp(52));
+            gap(empty, 12);
+            empty.addView(label("未找到符合条件的商品", 15, INK, true), WRAP_CONTENT, WRAP_CONTENT);
+            empty.addView(label("试试更换关键词或清空当前分类与排序筛选", 12, MUTED, false), WRAP_CONTENT, WRAP_CONTENT);
+            gap(empty, 16);
+            TextView reset = chip("重置筛选", 13, GREEN, LIGHT, 18);
+            reset.setOnClickListener(v -> { category = filter = ""; sort = "default"; catalog(1); });
+            empty.addView(reset, WRAP_CONTENT, dp(38));
+            gap(empty, 12);
+            return;
+        }
+        LinearLayout foot = box(true, 0);
+        foot.setGravity(Gravity.CENTER);
+        TextView end = label(pageFailed ? "加载未完成，点击重试" : hasNext ? "正在加载更多…" : "已展示全部商品",
+                12, pageFailed ? WARN : FAINT, false);
+        if (pageFailed) end.setOnClickListener(v -> catalog(catalogPage + 1));
+        else if (hasNext) {
+            foot.addView(Phase2Ui.spinner(this, GREEN), dp(14), dp(14));
+            gap(foot, 6);
+            scroll.setOnScrollChangeListener((v,x,y,ox,oy) -> {
+                if (v == scroll && !loading && !pageFailed && !v.canScrollVertically(1)) catalog(catalogPage + 1);
             });
-        }
-        gap(page, 12);
+        } else rule(foot);
+        foot.addView(end);
+        if (!pageFailed && !hasNext) rule(foot);
+        page.addView(foot, MATCH_PARENT, dp(52));
+    }
+
+    void rule(LinearLayout foot) {
+        gap(foot, 8);
+        View line = new View(this);
+        line.setBackgroundColor(LINE);
+        foot.addView(line, dp(28), dp(1));
+        gap(foot, 8);
+    }
+
+    ImageView imageSearch() {
+        ImageView v = new ImageView(this);
+        v.setImageResource(android.R.drawable.ic_menu_search);
+        v.setColorFilter(FAINT);
+        return v;
+    }
+
+    LinearLayout productCard(JSONObject p) {
+        String title = p.optString("name"), code = p.optString("code");
+        int size = (width() - 12) / 2, count = stock(code);
+        boolean multi = p.optBoolean("has_multi_sku"), sold = !offline && count == 0;
+        LinearLayout card = box(false, 0);
+        round(card, WHITE, 16);
+        card.addView(photos.view(Phase2Tokens.str(p, "primary_image_url"), size, sold, 16), MATCH_PARENT, dp(size));
+        LinearLayout info = box(false, 10);
+        TextView name = label(title, 14, sold ? FAINT : INK, true);
+        name.setPadding(0, 0, 0, 0);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        info.addView(name, MATCH_PARENT, dp(38));
         if (!offline) {
-            LinearLayout price = box(true, 0);
-            flex(price, amount(price(detail), 24, sold));
-            if (sold) price.addView(tag("已售罄", PINK, RED));
-            else if (count <= 5) price.addView(tag("仅剩 " + count + " 件", AMBER, WARN));
-            else price.addView(label("库存充足 · 现货 " + count + " 件", 12, 0xff1f6e4a, true));
-            page.addView(price);
+            gap(info, 4);
+            LinearLayout attrs = box(true, 0);
+            if (multi) {
+                TextView badge = chip("多规格", 10, GREEN, TINT, 5);
+                round(badge, TINT, 5);
+                attrs.addView(badge, WRAP_CONTENT, dp(18));
+                gap(attrs, 6);
+            }
+            boolean low = count > 0 && count <= 5;
+            TextView hint = chip(low ? "仅剩 " + count + " 件" : p.optString("category"), 11, low ? WARN : MUTED, WHITE, 0);
+            attrs.addView(hint, WRAP_CONTENT, dp(18));
+            info.addView(attrs);
+            gap(info, 8);
+            LinearLayout actions = box(true, 0);
+            TextView price = amount(p.optLong("price_cents"), 17, sold);
+            price.setPadding(0, 0, 0, 0);
+            if (multi) startingPrice(price);
+            price.setAutoSizeTextTypeUniformWithConfiguration(10, 17, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            price.setSingleLine();
+            actions.addView(price, new LinearLayout.LayoutParams(0, dp(28), 1));
+            price.setGravity(Gravity.CENTER_VERTICAL);
+            TextView plus = chip(multi ? "选规格" : "+", multi ? 11 : 19, GREEN, LIGHT, multi ? 9 : 0);
+            plus.setContentDescription("加入购物车 " + title);
+            plus.setOnClickListener(v -> {
+                if (multi) openProduct(code, true);
+                else cart.add(p, null, 1);
+            });
+            plus.setEnabled(!sold);
+            if (sold) plus.setVisibility(View.INVISIBLE);
+            actions.addView(plus, multi ? WRAP_CONTENT : dp(28), dp(multi ? 26 : 28));
+            info.addView(actions);
         }
-        page.addView(label(title, 20, sold ? FAINT : INK, true));
-        if (!p.optString("summary").isEmpty()) page.addView(label(p.optString("summary"), 14, MUTED, false));
-        if (!p.optString("unit_spec").isEmpty()) page.addView(label(p.optString("unit_spec"), 14, INK, true));
-        JSONObject specs = p.optJSONObject("specs");
-        if (specs != null) for (Iterator<String> it = specs.keys(); it.hasNext();) {
-            String k = it.next();
-            if (offline || !k.equals("售价")) page.addView(label(k + "　" + specs.optString(k), 15, INK, false));
-        }
-        LinearLayout actions = bar();
-        flex(actions, button("咨询客服", false, () -> ask("介绍一下" + title)));
-        gap(actions, 10);
-        flex(actions, action(sold ? "暂时缺货" : "加入购物车", () -> add(detail), !sold && !offline));
-    }
-
-    void change(String sku, int count) {
-        if (placing) return;
-        if (count > 99) { toast("每款最多购买 99 件"); return; }
-        SharedPreferences.Editor edit = prefs.edit();
-        String key = scope() + ":cart:" + sku;
-        if (count <= 0) { cart.remove(sku); edit.remove(key); }
-        else { cart.put(sku, count); edit.putInt(key, count); }
-        changed.remove(sku);
-        edit.apply();
-    }
-
-    void add(String sku) {
-        if (offline) { toast("请先连接商城服务"); return; }
-        int before = cart.getOrDefault(sku, 0);
-        if (before >= stock(sku)) { toast("库存不足"); return; }
-        change(sku, before + 1);
-        if (cart.getOrDefault(sku, 0) > before) toast("已加入购物车");
-        int y = scroll.getScrollY();
-        render();
-        scroll.post(() -> scroll.scrollTo(0, y));
+        card.addView(info);
+        card.setOnClickListener(v -> openProduct(code, false));
+        return card;
     }
 
     void empty(String title) {
@@ -1197,73 +1271,156 @@ public class MainActivity extends Activity {
         page.addView(button("去逛逛", true, () -> go(0)));
     }
 
-    String stockIssue(String sku) {
-        if (!products.containsKey(sku)) return "商品已下架";
-        if (stock(sku) == 0) return "已售罄";
-        if (stock(sku) < cart.get(sku)) return "库存不足，当前仅剩 " + stock(sku) + " 件";
-        return "";
+    void openProduct(String code, boolean choose) {
+        detail = code;
+        chosen = null;
+        units = 1;
+        if (!choose) show(PRODUCT);
+        if (offline) return;
+        int current = ++navigation;
+        request(api.shop + "/products/" + android.net.Uri.encode(code), null, data -> {
+            if (current != navigation) return;
+            products.put(code, data);
+            if (choose) showSheet(data);
+            else render();
+        }, e -> {
+            if (current != navigation) return;
+            if (e.status == 404) { products.remove(code); go(0); }
+            error(e, () -> openProduct(code, choose));
+        });
     }
 
-    long total() {
-        long sum = 0;
-        for (String sku : cart.keySet()) if (products.containsKey(sku)) {
-            try { sum = Math.addExact(sum, Math.multiplyExact(price(sku), (long)cart.get(sku))); }
-            catch (ArithmeticException e) { return -1; }
+    void showSheet(JSONObject p) {
+        if (p.optJSONArray("skus") == null) { openProduct(p.optString("code"), true); return; }
+        if (p.optJSONArray("skus").length() == 0) { toast("当前规格已售罄"); return; }
+        sheet = new SkuSheet(this, p);
+        sheet.show();
+    }
+
+    void details() {
+        JSONObject p = products.get(detail);
+        String title = p.optString("name");
+        int size = width() + 32;
+        List<String> urls = new ArrayList<>();
+        JSONArray images = p.optJSONArray("images");
+        for (int i = 0; images != null && i < images.length(); i++) urls.add(images.optJSONObject(i).optString("url"));
+        if (urls.isEmpty()) {
+            String primary = Phase2Tokens.str(p, "primary_image_url");
+            if (!primary.isEmpty()) urls.add(primary);
+            JSONArray gallery = p.optJSONArray("gallery_urls");
+            for (int i = 0; gallery != null && i < gallery.length(); i++)
+                if (!urls.contains(gallery.optString(i))) urls.add(gallery.optString(i));
         }
-        return sum;
-    }
-
-    void basket() {
-        if (cart.isEmpty()) { empty("购物车还是空的"); return; }
-        if (offline) { page.addView(label("连接后可核对商品和结算", 16, MUTED, false)); return; }
-        long sum = total();
-        boolean valid = sum >= 0 && !loading;
-        for (String sku : cart.keySet()) {
-            int quantity = cart.get(sku);
-            JSONObject p = products.getOrDefault(sku, json("name", sku));
-            String issue = stockIssue(sku);
-            valid &= issue.isEmpty();
-            LinearLayout row = box(true, 10);
-            round(row, issue.isEmpty() ? WHITE : PINK, 16);
-            row.addView(photos.view(p.optString("primary_image_url"), 78, false, 10), dp(78), dp(78));
-            gap(row, 10);
-            LinearLayout info = box(false, 0);
-            info.addView(label(p.optString("name"), 16, INK, true));
-            if (!issue.isEmpty()) info.addView(label(issue, 12, RED, true));
-            if (changed.contains(sku)) info.addView(label("商品价格已更新", 12, RED, true));
-            LinearLayout amount = box(true, 0);
-            flex(amount, amount(p.optLong("price_cents"), 16, false));
-            amount.addView(button(quantity == 1 ? "删" : "−", false, () -> { change(sku, quantity-1); render(); }));
-            amount.addView(label("  " + quantity + "  ", 15, INK, true));
-            TextView plus = button("＋", false, () -> add(sku));
-            plus.setEnabled(quantity < Math.min(99, stock(sku)));
-            if (!plus.isEnabled()) plus.setAlpha(.4f);
-            amount.addView(plus);
-            info.addView(amount);
-            flex(row, info);
-            page.addView(row);
-            gap(page, 12);
+        if (urls.isEmpty()) urls.add("");
+        boolean sold = !offline && stock(detail) == 0;
+        FrameLayout gallery = new FrameLayout(this);
+        HorizontalScrollView carousel = new HorizontalScrollView(this);
+        carousel.setHorizontalScrollBarEnabled(false);
+        LinearLayout slides = box(true, 0);
+        carousel.addView(slides);
+        for (String url : urls) slides.addView(photos.view(url, size, sold, 0), dp(size), dp(size));
+        gallery.addView(carousel, MATCH_PARENT, MATCH_PARENT);
+        page.setPadding(0, 0, 0, 0);
+        page.addView(gallery, MATCH_PARENT, dp(size));
+        TextView back = chip("‹", 24, INK, 0xe6ffffff, 0);
+        outline(back, 0xe6ffffff, LINE, 18);
+        back.setContentDescription("返回");
+        back.setOnClickListener(v -> onBackPressed());
+        var pos = new FrameLayout.LayoutParams(dp(36), dp(36));
+        pos.leftMargin = pos.topMargin = dp(16);
+        gallery.addView(back, pos);
+        if (urls.size() > 1) {
+            TextView position = chip("1/" + urls.size(), 11, WHITE, 0xad182f28, 9);
+            position.setFontFeatureSettings("tnum");
+            var badge = new FrameLayout.LayoutParams(WRAP_CONTENT, dp(22), Gravity.END | Gravity.BOTTOM);
+            badge.rightMargin = dp(16);
+            badge.bottomMargin = dp(14);
+            gallery.addView(position, badge);
+            carousel.setOnScrollChangeListener((v,x,y,ox,oy) ->
+                    position.setText((1 + Math.round((float)x / dp(size))) + "/" + urls.size()));
+            carousel.setOnTouchListener((v, event) -> {
+                if (event.getAction() != android.view.MotionEvent.ACTION_UP) return false;
+                carousel.smoothScrollTo(Math.round((float) carousel.getScrollX() / dp(size)) * dp(size), 0);
+                return true;
+            });
         }
-        page.addView(label(sum < 0 ? "订单金额超出范围" : "合计  " + money(sum), 20, INK, true));
-        gap(page, 12);
-        page.addView(action("去结算", () -> {
-            if (user == null) { toast("请先登录后再提交订单"); login(CHECKOUT); }
-            else loadAddresses(CHECKOUT);
-        }, valid));
+        LinearLayout content = box(false, 16);
+        page.addView(content);
+        LinearLayout info = box(false, 16);
+        round(info, WHITE, 16);
+        content.addView(info);
+        if (!offline) {
+            LinearLayout price = box(true, 0);
+            TextView value = amount((chosen == null ? p : chosen).optLong("price_cents"), 24, sold);
+            if (chosen == null && p.optBoolean("has_multi_sku")) startingPrice(value);
+            flex(price, value);
+            price.addView(label("已售 " + p.optInt("sold_count") + " 件", 11, FAINT, false));
+            info.addView(price);
+        }
+        info.addView(label(title, 17, INK, true));
+        if (!p.optString("category").isEmpty()) info.addView(tag(p.optString("category"), TINT, GREEN), WRAP_CONTENT, WRAP_CONTENT);
+        if (!p.optString("summary").isEmpty()) info.addView(label(p.optString("summary"), 13, MUTED, false));
+        if (!offline) {
+            gap(content, 12);
+            LinearLayout entry = box(true, 16);
+            round(entry, WHITE, 16);
+            entry.addView(label("已选", 13, MUTED, false), dp(42), WRAP_CONTENT);
+            TextView selection = label(chosen == null ? "请选择规格" : chosen.optString("spec_name") + "，" + units + " 件", 13, INK, true);
+            selection.setSingleLine();
+            selection.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            flex(entry, selection);
+            entry.addView(label("›", 18, FAINT, false));
+            entry.setOnClickListener(v -> showSheet(p));
+            content.addView(entry);
+        }
+        LinearLayout actions = Phase2Ui.stickyBar(this);
+        actions.addView(button("咨询客服", false, () -> ask("介绍一下" + title)));
+        gap(actions, 8);
+        flex(actions, action(sold ? "暂时缺货" : "加入购物车", () -> {
+            if (chosen == null && p.optBoolean("has_multi_sku")) showSheet(p);
+            else cart.add(p, chosen, units);
+        }, !sold && !offline));
+        if (!sold && !offline) {
+            gap(actions, 8);
+            flex(actions, button("立即购买", true, () -> showSheet(p)));
+        }
     }
 
-    void line(LinearLayout card, String url, String title, String spec, long unit, int qty, long subtotal, String issue) {
+    LinearLayout stepper(int qty, int max, boolean delete, Consumer<Integer> change) {
+        LinearLayout row = box(true, 0);
+        round(row, 0xfff2f1ec, 16);
+        for (int n = -1; n <= 1; n++) {
+            int next = qty + n;
+            boolean enabled = n < 0 ? qty > 1 || delete : n > 0 && qty < max;
+            TextView v = chip(n < 0 ? next == 0 && delete ? "删" : "−" : n > 0 ? "+" : "" + qty,
+                    13, enabled || n == 0 ? INK : 0xffaeb7b3, 0, 0);
+            v.setFontFeatureSettings("tnum");
+            if (enabled) v.setOnClickListener(x -> change.accept(next));
+            else v.setEnabled(false);
+            row.addView(v, dp(delete ? 28 : 32), dp(delete ? 28 : 32));
+        }
+        return row;
+    }
+
+    static String skuLabel(JSONObject row, String key) {
+        String name = Phase2Tokens.str(row, key);
+        return name.isEmpty() ? "" : "规格：" + name;
+    }
+
+    void line(LinearLayout card, String url, String title, String spec, long unit, int qty, String issue) {
         LinearLayout row = box(true, 4);
         if (!issue.isEmpty()) round(row, PINK, 10);
         row.addView(photos.view(url, 56, false, 10), dp(56), dp(56));
         gap(row, 8);
         LinearLayout info = box(false, 0);
-        info.addView(label(title, 15, INK, true));
+        info.addView(label(title, 14, INK, true));
         if (!spec.isEmpty()) info.addView(label(spec, 12, MUTED, false));
-        info.addView(label(money(unit) + " × " + qty, 13, MUTED, false));
+        LinearLayout price = box(true, 0);
+        flex(price, amount(unit, 15, false));
+        price.addView(label("×" + qty, 13, MUTED, false));
+        info.addView(price);
         if (!issue.isEmpty()) info.addView(label(issue, 12, RED, true));
         flex(row, info);
-        row.addView(amount(subtotal, 16, false));
         card.addView(row);
     }
 
@@ -1288,27 +1445,21 @@ public class MainActivity extends Activity {
             outline(address, AMBER, 0xfff0d5a8, 16);
             address.addView(label("填好收货信息后即可提交订单", 13, WARN, false));
         }
-        long sum = total();
-        boolean valid = selected != null && !cart.isEmpty() && !offline && sum >= 0;
-        for (String sku : cart.keySet()) {
-            String issue = stockIssue(sku);
-            if (!issue.isEmpty()) valid = false;
-            else if (changed.contains(sku)) issue = "价格已更新，请确认后再提交";
-            if (!issue.isEmpty()) {
-                TextView banner = tag(products.getOrDefault(sku, json()).optString("name", sku) + " " + issue + " · 返回修改", PINK, RED);
-                banner.setOnClickListener(v -> go(1));
-                page.addView(banner);
-                gap(page, 12);
-            }
-        }
+        long sum = cart.total();
+        List<JSONObject> lines = cart.selected();
+        boolean valid = selected != null && !lines.isEmpty() && !offline && sum >= 0;
         LinearLayout items = card();
         items.addView(label(name + " · 商品清单", 14, GREEN, true));
-        for (String sku : cart.keySet()) {
-            JSONObject p = products.getOrDefault(sku, json("name", sku));
-            int qty = cart.get(sku);
-            long unit = p.optLong("price_cents");
-            line(items, p.optString("primary_image_url"), p.optString("name"), spec(p), unit, qty,
-                    sum < 0 ? 0 : unit * qty, changed.contains(sku) ? "价格已更新" : stockIssue(sku));
+        for (JSONObject row : lines) {
+            int qty = row.optInt("qty"), stock = row.optInt("stock_qty");
+            long unit = row.optLong("unit_price_cents");
+            String issue = "";
+            if (qty > stock) {
+                valid = false;
+                issue = "库存不足，当前仅剩 " + stock + " 件，请返回调整";
+            } else if (changed.contains(row.optString("sku_id"))) issue = "价格已更新，请确认后再提交";
+            line(items, Phase2Tokens.str(row, "image_url"), row.optString("product_name"),
+                    skuLabel(row, "sku_name"), unit, qty, issue);
         }
         if (sum < 0) { page.addView(label("订单金额超出范围", 14, RED, true)); return; }
         LinearLayout totals = card();
@@ -1340,9 +1491,11 @@ public class MainActivity extends Activity {
         JSONArray items = new JSONArray();
         JSONArray quantities = new JSONArray();
         // TreeMap keeps the same SKU order across restarts. Price corrections retain the request ID.
-        for (String sku : cart.keySet()) {
-            quantities.put(sku).put(cart.get(sku));
-            items.put(json("product_code", sku, "qty", cart.get(sku), "expected_unit_price_cents", price(sku)));
+        for (JSONObject row : cart.selected()) {
+            String sku = row.optString("sku_id");
+            quantities.put(sku).put(row.optInt("qty"));
+            items.put(json("product_code", row.optString("product_code"), "sku_id", sku,
+                    "qty", row.optInt("qty"), "expected_unit_price_cents", row.optLong("unit_price_cents")));
         }
         String key = scope() + ":request";
         String contents = digest(quantities);
@@ -1361,7 +1514,7 @@ public class MainActivity extends Activity {
     }
 
     void checkout() {
-        if (busy || placing || selected == null || cart.isEmpty()) return;
+        if (busy || placing || selected == null || cart.selected().isEmpty()) return;
         placing = busy = true;
         render();
         JSONObject body = checkoutBody();
@@ -1369,8 +1522,9 @@ public class MainActivity extends Activity {
         String current = prefs.getString(key + ":snapshot", "");
         request(api.shop + "/orders", body, data -> {
             placing = busy = false;
-            for (String sku : new ArrayList<>(cart.keySet())) change(sku, 0);
-            prefs.edit().remove(scope() + ":address").remove(key).remove(key + ":address")
+            for (JSONObject row : cart.selected()) cart.rows.remove(row.optString("sku_id"));
+            cart.direct = null;
+            prefs.edit().remove(key + ":retry").remove(scope() + ":address").remove(key).remove(key + ":address")
                     .remove(key + ":items").remove(key + ":snapshot").apply();
             addressId = "";
             choosing = false;
@@ -1390,19 +1544,22 @@ public class MainActivity extends Activity {
             placing = busy = false;
             if (NetworkIssue.from(e) != null) {
                 render();
+                prefs.edit().putString(key + ":retry", new JSONArray(cart.selected()).toString()).apply();
                 error(e, this::checkout);
                 return;
             }
             String title = Phase2Tokens.errorMessage(e), message = "", button = "我知道了";
-            String sku = e.details.optString("product_code");
+            String sku = e.details.optString("sku_id");
+            JSONObject affected = cart.direct != null ? cart.direct : cart.rows.get(sku);
             switch (e.code) {
                 case "PRICE_CHANGED" -> {
                     JSONArray items = e.details.optJSONArray("changed_items");
                     changed.clear();
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject item = items.optJSONObject(i);
-                        String code = item.optString("product_code");
-                        put(products.get(code), "price_cents", item.optLong("current_price_cents"));
+                        String code = item.optString("sku_id");
+                        JSONObject row = cart.direct != null ? cart.direct : cart.rows.get(code);
+                        if (row != null) put(row, "unit_price_cents", item.optLong("current_price_cents"));
                         changed.add(code);
                     }
                     title = "商品价格已更新";
@@ -1410,19 +1567,27 @@ public class MainActivity extends Activity {
                 }
                 case "INSUFFICIENT_STOCK" -> {
                     long available = e.details.optLong("available_stock");
-                    put(products.get(sku), "stock_qty", available);
+                    if (affected != null) put(affected, "stock_qty", available);
                     title = "部分商品库存不足";
-                    message = products.get(sku).optString("name") + " 当前仅剩 " + available + " 件，请调整数量后重试。";
+                    message = Phase2Tokens.str(affected, "product_name") + " " + Phase2Tokens.str(affected, "sku_name") + " 当前仅剩 " + available + " 件，请调整数量后重试。";
                     button = "返回调整";
                 }
-                case "PRODUCT_UNAVAILABLE" -> products.remove(sku);
+                case "PRODUCT_UNAVAILABLE", "SKU_UNAVAILABLE" -> { go(1); toast("商品或规格已下架，请重新选择"); return; }
                 case "ADDRESS_NOT_FOUND" -> { error(e); loadAddresses(CHECKOUT); return; }
                 case "DUPLICATE_REQUEST_CONFLICT" -> title = "订单信息已变更，请刷新确认后重新提交";
             }
             render();
             if (message.isEmpty()) toast(title);
             else new AlertDialog.Builder(this).setTitle(title).setMessage(message)
-                    .setPositiveButton(button, (d,w) -> { if (e.code.equals("INSUFFICIENT_STOCK")) go(1); }).show();
+                    .setPositiveButton(button, (d,w) -> {
+                        if (!e.code.equals("INSUFFICIENT_STOCK")) return;
+                        if (cart.direct == null) go(1);
+                        else {
+                            String code = cart.direct.optString("product_code");
+                            cart.direct = null;
+                            openProduct(code, false);
+                        }
+                    }).show();
         });
     }
 
@@ -1698,6 +1863,8 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (busy || (reading && refreshingPage)) return;
+        if (sheet != null) { sheet.close(); return; }
+        if (ServiceUrl.SWITCH && screen.equals(DebugEnvScreen.TITLE)) { show(ACCOUNT); return; }
         switch (screen) {
             case EDIT -> show(ADDR);
             case ADDR -> { if (choosing) loadAddresses(CHECKOUT); else show(ACCOUNT); }
@@ -1716,7 +1883,6 @@ public class MainActivity extends Activity {
                 if (!no.isEmpty()) loadOrder(no);
                 else go(2);
             }
-            case DebugEnvScreen.TITLE -> show(ACCOUNT);
             case ACCOUNT, LOGIN -> go(tab);
             default -> { if (tab != 0 || !screen.isEmpty()) go(0); else super.onBackPressed(); }
         }

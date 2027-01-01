@@ -231,8 +231,10 @@ final class OrderDetailScreen {
         if (lines != null) {
             for (int i = 0; i < lines.length(); i++) {
                 JSONObject item = lines.optJSONObject(i);
-                a.line(items, item.optString("product_image_snapshot"), item.optString("product_name_snapshot"), "",
-                        item.optLong("unit_price_cents_snapshot"), item.optInt("qty"), item.optLong("line_total_cents"), "");
+                a.line(items, Phase2Tokens.str(item, "sku_image_snapshot").isEmpty()
+                                ? Phase2Tokens.str(item, "product_image_snapshot") : item.optString("sku_image_snapshot"),
+                        item.optString("product_name_snapshot"), MainActivity.skuLabel(item, "sku_name_snapshot"),
+                        item.optLong("unit_price_cents_snapshot"), item.optInt("qty"), "");
             }
         }
         a.pair(items, "商品总额", MainActivity.money(order.optLong("subtotal_cents")));
