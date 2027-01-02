@@ -89,11 +89,15 @@ public class MallTest {
     }
 
     private static org.robolectric.android.controller.ActivityController<MainActivity> start() {
+        return start(MainActivity.class);
+    }
+
+    private static <T extends MainActivity> org.robolectric.android.controller.ActivityController<T> start(Class<T> type) {
         String port = System.getenv("MALL_PORT");
         assumeTrue("请用 android/check.py 运行隔离联调", "1".equals(System.getenv("MALL_INTEGRATION")) && port != null);
         org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("mall", 0).edit()
                 .putString(ServiceUrl.KEY, Phase2TestSupport.baseUrl()).commit();
-        return Robolectric.buildActivity(MainActivity.class).setup();
+        return Robolectric.buildActivity(type).setup();
     }
 
     @Test public void acP3Ui01_buildTypePolicy() throws Exception {
@@ -108,7 +112,7 @@ public class MallTest {
         try (var controller = Robolectric.buildActivity(MainActivity.class)) {
             MainActivity activity = controller.get();
             activity.api = new Api("", "", override);
-            assertEquals(BuildConfig.DEBUG ? override : BuildConfig.API_BASE_URL, activity.api.baseUrl);
+            assertEquals(BuildConfig.DEBUG ? override : BuildConfig.API_BASE_URL.replaceFirst("/+$", ""), activity.api.baseUrl);
             activity.page = activity.box(false, 0);
             activity.user = json("nickname", "林知夏");
             activity.account();
@@ -213,7 +217,7 @@ public class MallTest {
                     click(activity.root, "开发者环境（Debug）");
                 } else {
                     assertFalse(activity.prefs.contains(ServiceUrl.KEY));
-                    assertEquals(BuildConfig.API_BASE_URL, activity.api.baseUrl);
+                    assertEquals(BuildConfig.API_BASE_URL.replaceFirst("/+$", ""), activity.api.baseUrl);
                 }
             }
         }
@@ -2141,6 +2145,163 @@ public class MallTest {
             for (String code : new String[]{"COUPON_EXPIRED", "COUPON_NOT_AVAILABLE", "COUPON_DISCOUNT_CHANGED",
                     "COUPON_THRESHOLD_NOT_MET", "REVIEW_ALREADY_SUBMITTED", "REVIEW_WINDOW_EXPIRED", "VALIDATION_ERROR"})
                 assertFalse(Phase2Tokens.errorMessage(code, "java.io.IOException").matches(".*[A-Za-z].*"));
+        }
+    }
+
+    public static class MergeActivity extends MainActivity {
+        final java.util.List<String> attempts = new java.util.ArrayList<>();
+        int loseAckAt;
+
+        @Override void request(String method, String path, JSONObject body, java.util.function.Consumer<JSONObject> done,
+                               java.util.function.Consumer<Api.Failure> failed) {
+            if (path.endsWith("/cart/merge")) {
+                attempts.add(body.toString());
+                if (attempts.size() == loseAckAt) {
+                    super.request(method, path, body, data -> failed.accept(Api.Failure.from(new java.io.IOException())), failed);
+                    return;
+                }
+                if (loseAckAt == 0 && attempts.size() == 1) {
+                    failed.accept(new Api.Failure(503, json()));
+                    return;
+                }
+            }
+            super.request(method, path, body, done, failed);
+        }
+    }
+
+    private static void signOut(MainActivity a) throws Exception {
+        a.go(0);
+        click(a.root, "账号");
+        click(a.root, "退出登录");
+        positive();
+        await(() -> a.user == null && !a.loading);
+    }
+
+    @Test public void acP6MergeOverlappingGuests() throws Exception {
+        try (var controller = start(MergeActivity.class)) {
+            MergeActivity a = controller.get();
+            await(() -> !a.loading);
+            a.cart.add(a.products.get("P-01"), null, 1);
+            await(() -> !a.cart.pending);
+            click(a.root, "登录");
+            account(a, "13800000064", true);
+            String key = a.scope() + ":mergeBody";
+            String original = a.attempts.get(0);
+            a.go(1);
+            await(() -> !a.cart.pending);
+            click(a.root, "×");
+            assertEquals(original, a.prefs.getString(key, ""));
+            signOut(a);
+            a.cart.add(a.products.get("P-02"), null, 1);
+            await(() -> !a.cart.pending);
+            click(a.root, "登录");
+            account(a, "13800000064", false);
+            assertFalse(a.prefs.contains(":guest"));
+            assertEquals(original, a.prefs.getString(key, ""));
+            a.go(1);
+            await(() -> !a.cart.pending);
+            assertNotNull(find(a.root, "本地购物车暂未同步（2 件），可核对明细后重试"));
+            click(a.root, "查看明细");
+            assertNotNull(find(a.cart.modal, "晨雾保温杯"));
+            assertNotNull(find(a.cart.modal, "林间帆布包"));
+            click(a.root, "我知道了");
+            click(a.root, "重试同步");
+            await(() -> !a.cart.pending);
+            JSONObject first = a.api.call("GET", a.api.shop + "/cart", null, "");
+            assertFalse(a.prefs.contains(":guest"));
+            assertFalse(a.prefs.contains(key));
+            assertFalse(a.prefs.contains(a.scope() + ":mergeQueue"));
+            assertEquals(2, first.getInt("total_qty"));
+            assertEquals(2, first.getJSONArray("valid_items").length());
+            for (String code : new String[]{"P-01", "P-02"})
+                assertEquals(1, a.cart.rows.get("sku_" + code + "_default").getInt("qty"));
+            signOut(a);
+            click(a.root, "登录");
+            account(a, "13800000065", true);
+            a.go(1);
+            await(() -> !a.cart.pending);
+            JSONObject second = a.api.call("GET", a.api.shop + "/cart", null, "");
+            assertEquals(0, second.getInt("total_qty"));
+            assertEquals(3, a.attempts.size());
+            assertEquals(original, a.attempts.get(1));
+            assertNotEquals(new JSONObject(original).getString("merge_request_id"),
+                    new JSONObject(a.attempts.get(2)).getString("merge_request_id"));
+        }
+    }
+
+    @Test public void acP6MergeQueueSurvivesRestartAndLostReplies() throws Exception {
+        String scope, original, queued;
+        try (var controller = start(MergeActivity.class)) {
+            MergeActivity a = controller.get();
+            await(() -> !a.loading);
+            a.loseAckAt = 1;
+            a.cart.add(a.products.get("P-01"), null, 1);
+            await(() -> !a.cart.pending);
+            click(a.root, "登录");
+            account(a, "13800000066", true);
+            scope = a.scope();
+            original = a.attempts.get(0);
+            signOut(a);
+            a.cart.add(a.products.get("P-01"), null, 1);
+            await(() -> !a.cart.pending);
+            a.prefs.edit().putInt(scope + ":cart:P-02", 1).commit();
+            click(a.root, "登录");
+            account(a, "13800000066", false);
+            assertFalse(a.prefs.contains(scope + ":cart:P-02"));
+            assertFalse(a.prefs.contains(":guest"));
+            queued = a.prefs.getString(scope + ":mergeQueue", "");
+            assertEquals(2, new JSONArray(queued).length());
+            a.go(1);
+            await(() -> !a.cart.pending);
+            assertNotNull(find(a.root, "本地购物车暂未同步（3 件），可核对明细后重试"));
+            click(a.root, "×");
+            assertEquals(queued, a.prefs.getString(scope + ":mergeQueue", ""));
+        }
+        // Discard the process-wide preferences cache so the next Activity must read disk.
+        org.robolectric.shadows.ShadowContextImpl.reset();
+        try (var controller = start(MergeActivity.class)) {
+            MergeActivity a = controller.get();
+            await(() -> !a.loading);
+            assertEquals(scope, a.scope());
+            assertEquals(original, a.prefs.getString(scope + ":mergeBody", ""));
+            assertEquals(queued, a.prefs.getString(scope + ":mergeQueue", ""));
+            JSONObject merchant = a.api.call("POST", "/auth/register",
+                    json("username", "queue_branch", "name", "合并分店", "password", "Test12345"), "");
+            a.openStore(Phase2TestSupport.adminCall("GET", "/admin/api/store", null, merchant.getString("token")).getString("id"));
+            await(() -> !a.loading);
+            assertFalse(a.offline);
+            assertEquals(0, a.cart.count());
+            assertFalse(a.prefs.contains(a.scope() + ":mergeBody"));
+            a.openStore("");
+            await(() -> !a.loading);
+            a.go(1);
+            await(() -> !a.cart.pending);
+            assertEquals(1, a.cart.count());
+            a.loseAckAt = 2;
+            click(a.root, "重试同步");
+            await(() -> !a.cart.pending);
+            assertEquals(original, a.attempts.get(0));
+            String next = a.attempts.get(1);
+            assertEquals(next, a.prefs.getString(scope + ":mergeBody", ""));
+            assertNotNull(find(a.root, "本地购物车暂未同步（2 件），可核对明细后重试"));
+            signOut(a);
+            click(a.root, "登录");
+            account(a, "13800000067", true);
+            assertEquals(0, a.api.call("GET", a.api.shop + "/cart", null, "").getInt("total_qty"));
+            assertEquals(next, a.prefs.getString(scope + ":mergeBody", ""));
+            signOut(a);
+            click(a.root, "登录");
+            account(a, "13800000066", false);
+            a.go(1);
+            await(() -> !a.cart.pending);
+            click(a.root, "重试同步");
+            await(() -> !a.cart.pending);
+            assertEquals(java.util.List.of(original, next, next), a.attempts);
+            assertEquals(3, a.api.call("GET", a.api.shop + "/cart", null, "").getInt("total_qty"));
+            assertEquals(2, a.cart.rows.get("sku_P-01_default").getInt("qty"));
+            assertFalse(a.prefs.contains(scope + ":mergeBody"));
+            assertFalse(a.prefs.contains(scope + ":mergeQueue"));
+            assertFalse(a.prefs.contains(scope + ":cart:P-02"));
         }
     }
 

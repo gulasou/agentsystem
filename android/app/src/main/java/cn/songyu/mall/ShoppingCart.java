@@ -1,5 +1,6 @@
 package cn.songyu.mall;
 
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.view.Gravity;
 import android.view.View;
@@ -55,6 +56,9 @@ final class ShoppingCart {
         modal = null;
         dismissed = warning = pending = false;
         if (a.user == null) read(local());
+        // A cold start or store switch may never reach sync if the catalog request fails.
+        else if (a.prefs.contains(a.scope() + ":mergeBody") && a.prefs.contains(local()))
+            claim(new JSONArray());
     }
 
     void migrate(JSONArray catalog) {
@@ -96,19 +100,20 @@ final class ShoppingCart {
         return sum;
     }
 
-    private Set<String> appendLegacy(JSONArray items, JSONArray catalog) {
-        if (a.prefs.contains(a.scope() + ":legacyMerging")) return Collections.emptySet();
+    private void appendLegacy(JSONArray items, JSONArray catalog, SharedPreferences.Editor edit) {
+        Set<String> active = a.prefs.getStringSet(a.scope() + ":legacyMerging", Collections.emptySet());
         String prefix = a.scope() + ":cart:";
         Map<String, JSONObject> legacy = new HashMap<>();
         for (var entry : a.prefs.getAll().entrySet()) {
-            if (items.length() >= 100) break;
             if (!entry.getKey().startsWith(prefix) || !(entry.getValue() instanceof Integer qty) || qty <= 0) continue;
             String code = entry.getKey().substring(prefix.length());
-            JSONObject row = json("product_code", code, "qty", Math.min(99, qty), "selected", true);
+            if (active.contains(code)) continue;
+            JSONObject row = json("product_code", code, "qty", Math.min(99, qty), "selected", true, "legacy", true);
             legacy.put(code, row);
             items.put(row);
+            edit.remove(entry.getKey());
         }
-        if (legacy.isEmpty()) return Collections.emptySet();
+        if (legacy.isEmpty()) return;
         // On sign-in the catalog can be paged. The server resolves omitted SKU IDs to the default.
         if (catalog == null) catalog = new JSONArray(a.products.values());
         for (int i = 0; i < catalog.length(); i++) {
@@ -116,7 +121,23 @@ final class ShoppingCart {
             JSONObject row = legacy.get(p.optString("code"));
             if (row != null) put(row, "sku_id", p.optString("default_sku_id", null));
         }
-        return legacy.keySet();
+    }
+
+    private JSONArray saved(String key) {
+        try { return new JSONArray(a.prefs.getString(key, "[]")); }
+        catch (JSONException ignored) { return new JSONArray(); }
+    }
+
+    private boolean claim(JSONArray catalog) {
+        String key = a.scope() + ":mergeQueue";
+        JSONArray queue = saved(key), guest = saved(local());
+        int before = queue.length();
+        var edit = a.prefs.edit().remove(local());
+        for (int i = 0; i < guest.length(); i++) queue.put(guest.optJSONObject(i));
+        appendLegacy(queue, catalog, edit);
+        if (queue.length() == before && !a.prefs.contains(local())) return true;
+        if (queue.length() > 0) edit.putString(key, queue.toString());
+        return persist(edit);
     }
 
     void sync(Runnable done) { sync(null, done); }
@@ -125,32 +146,57 @@ final class ShoppingCart {
         if (pending) return;
         dismissed = false;
         if (a.prefs.contains(a.scope() + ":mergeBody")) {
-            if (a.prefs.getBoolean(a.scope() + ":mergeRejected", false)) retry(done);
+            // Claim new rows without changing the key or payload of an unacknowledged write.
+            if (!claim(catalog)) done.run();
+            else if (a.prefs.getBoolean(a.scope() + ":mergeRejected", false)) retry(done);
             else request("GET", "", null, done);
             return;
         }
-        JSONArray guest;
-        try { guest = new JSONArray(a.prefs.getString(local(), "[]")); }
-        catch (JSONException ignored) { guest = new JSONArray(); }
-        String marker = a.scope() + ":merging";
+        JSONArray queue = saved(local());
+        var edit = a.prefs.edit().remove(local());
+        appendLegacy(queue, catalog, edit);
+        if (queue.length() == 0) request("GET", "", null, done);
+        else promote(edit, queue, done);
+    }
+
+    private boolean persist(SharedPreferences.Editor edit) {
+        if (edit.commit()) return true;
+        a.toast("本地购物车保存失败，请稍后重试");
+        return false;
+    }
+
+    private void promote(SharedPreferences.Editor edit, JSONArray queue, Runnable done) {
+        String scope = a.scope();
+        JSONArray guest = new JSONArray(), legacy = new JSONArray(), rest = new JSONArray();
+        for (int i = 0; i < queue.length(); i++) {
+            JSONObject row = queue.optJSONObject(i);
+            if (i >= 100) rest.put(row);
+            else if (row.optBoolean("legacy")) legacy.put(row);
+            else guest.put(row);
+        }
+        if (rest.length() == 0) edit.remove(scope + ":mergeQueue");
+        else edit.putString(scope + ":mergeQueue", rest.toString());
         JSONArray items = new JSONArray();
         for (int i = 0; i < guest.length(); i++) {
             JSONObject row = guest.optJSONObject(i);
             items.put(json("product_code", row.optString("product_code"), "sku_id", row.optString("sku_id"),
                     "qty", row.optInt("qty"), "selected", row.optBoolean("selected")));
         }
-        Set<String> legacy = appendLegacy(items, catalog);
-        if (items.length() == 0) {
-            request("GET", "", null, done);
-            return;
+        Set<String> codes = new HashSet<>();
+        for (int i = 0; i < legacy.length(); i++) {
+            JSONObject row = legacy.optJSONObject(i);
+            row.remove("legacy");
+            String code = row.optString("product_code");
+            codes.add(code);
+            edit.putInt(scope + ":cart:" + code, row.optInt("qty"));
+            items.put(row);
         }
         // Freeze the ordered request with its key before the first additive write.
         JSONObject body = json("items", items, "merge_request_id", UUID.randomUUID().toString());
-        var edit = a.prefs.edit().putString(marker, guest.toString()).remove(local())
-                .putString(a.scope() + ":mergeBody", body.toString());
-        if (!legacy.isEmpty()) edit.putStringSet(a.scope() + ":legacyMerging", legacy);
-        if (edit.commit()) request("POST", "/merge", body, done, legacy);
-        else { a.toast("本地购物车保存失败，请稍后重试"); done.run(); }
+        edit.putString(scope + ":merging", guest.toString()).putString(scope + ":mergeBody", body.toString());
+        if (!codes.isEmpty()) edit.putStringSet(scope + ":legacyMerging", codes);
+        if (persist(edit)) request("POST", "/merge", body, done, codes);
+        else done.run();
     }
 
     private JSONObject batch() {
@@ -175,11 +221,12 @@ final class ShoppingCart {
         pending = true;
         a.request(method, a.api.shop + "/cart" + path, body, data -> {
             pending = false;
+            SharedPreferences.Editor edit = null;
             if (path.equals("/merge")) {
-                var edit = a.prefs.edit().remove(a.scope() + ":merging").remove(a.scope() + ":mergeBody")
+                edit = a.prefs.edit().remove(a.scope() + ":merging").remove(a.scope() + ":mergeBody")
                         .remove(a.scope() + ":mergeRejected");
                 JSONArray warnings = data.optJSONArray("warnings");
-                warning = warnings.length() > 0;
+                warning |= warnings.length() > 0;
                 if (!legacy.isEmpty()) {
                     edit.remove(a.scope() + ":legacyMerging");
                     for (int i = 0; i < warnings.length(); i++) {
@@ -189,7 +236,6 @@ final class ShoppingCart {
                     if (data.optInt("merged_count", 1) > 0)
                         for (String code : legacy) edit.remove(a.scope() + ":cart:" + code);
                 }
-                edit.apply();
             }
             JSONObject cart = data.has("cart") ? data.optJSONObject("cart") : data;
             rows.clear();
@@ -202,6 +248,14 @@ final class ShoppingCart {
             if (method.equals("GET") && rows.isEmpty() && invalid.length() == 0)
                 read(a.scope() + ":request:retry");
             else if (!method.equals("GET")) a.prefs.edit().remove(a.scope() + ":request:retry").apply();
+            if (edit != null) {
+                JSONArray queue = saved(a.scope() + ":mergeQueue");
+                if (queue.length() > 0) {
+                    promote(edit, queue, done);
+                    return;
+                }
+                edit.apply();
+            }
             done.run();
         }, e -> {
             pending = false;
@@ -295,8 +349,11 @@ final class ShoppingCart {
     }
 
     private void recovery() {
-        JSONArray items = batch().optJSONArray("items");
-        if (items == null) return;
+        JSONArray active = batch().optJSONArray("items");
+        if (active == null) return;
+        JSONArray items = saved(a.scope() + ":merging"), queue = saved(a.scope() + ":mergeQueue");
+        for (int i = items.length(); i < active.length(); i++) items.put(active.optJSONObject(i));
+        for (int i = 0; i < queue.length(); i++) items.put(queue.optJSONObject(i));
         int count = 0;
         for (int i = 0; i < items.length(); i++) count += items.optJSONObject(i).optInt("qty");
         LinearLayout box = a.box(false, 10), head = a.box(true, 0), actions = a.box(true, 0);
@@ -335,9 +392,6 @@ final class ShoppingCart {
     void closeModal() { modal = null; a.render(); }
 
     private void details(JSONArray items) {
-        JSONArray guest;
-        try { guest = new JSONArray(a.prefs.getString(a.scope() + ":merging", "[]")); }
-        catch (JSONException e) { guest = new JSONArray(); }
         modal = SkuSheet.overlay(a, this::closeModal);
         LinearLayout box = a.box(false, 20);
         a.round(box, WHITE, 20);
@@ -348,10 +402,11 @@ final class ShoppingCart {
         list.addView(lines);
         box.addView(list, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1));
         for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.optJSONObject(i), saved = guest.optJSONObject(i);
+            JSONObject item = items.optJSONObject(i);
             String code = item.optString("product_code");
-            String name = saved == null ? str(a.products.get(code), "name") : str(saved, "product_name");
-            String spec = str(saved, "sku_name");
+            String name = str(item, "product_name");
+            if (name.isEmpty()) name = str(a.products.get(code), "name");
+            String spec = str(item, "sku_name");
             a.gap(lines, 10);
             a.divider(lines, LINE);
             lines.addView(a.label(name.isEmpty() ? code : name, 14, INK, true));
