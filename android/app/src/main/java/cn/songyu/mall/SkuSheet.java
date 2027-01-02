@@ -24,6 +24,7 @@ final class SkuSheet {
         this.product = product;
         JSONArray list = product.optJSONArray("skus");
         for (int i = 0; i < list.length(); i++) options.add(list.optJSONObject(i));
+        options.sort(Comparator.comparingInt(row -> row.optInt("sort_order")));
         sku = a.chosen == null ? options.get(0) : a.chosen;
         if (sku.optInt("stock_qty") == 0)
             for (JSONObject row : options) if (row.optInt("stock_qty") > 0) { sku = row; break; }
@@ -36,7 +37,11 @@ final class SkuSheet {
                 if (x.isEmpty() || y.isEmpty() || !pairs.add(Arrays.asList(x,y))) { axes.clear(); break; }
             }
         }
-        overlay = new FrameLayout(a);
+        overlay = overlay(a, this::close);
+    }
+
+    static FrameLayout overlay(MainActivity a, Runnable close) {
+        FrameLayout overlay = new FrameLayout(a);
         LinearLayout under = a.box(false, 0);
         while (a.root.getChildCount() > 0) {
             View child = a.root.getChildAt(0);
@@ -46,9 +51,10 @@ final class SkuSheet {
         overlay.addView(under, MATCH_PARENT, MATCH_PARENT);
         View mask = new View(a);
         mask.setBackgroundColor(0x73182f28);
-        mask.setOnClickListener(v -> close());
+        mask.setOnClickListener(v -> close.run());
         overlay.addView(mask, MATCH_PARENT, MATCH_PARENT);
         a.root.addView(overlay, MATCH_PARENT, MATCH_PARENT);
+        return overlay;
     }
 
     void close() {
@@ -60,11 +66,7 @@ final class SkuSheet {
         return Phase2Tokens.str(row.optJSONObject("spec_attrs"), axis);
     }
 
-    void show() {
-        a.chosen = sku;
-        int stock = sku.optInt("stock_qty"), max = Math.min(99, stock);
-        a.units = Math.max(1, Math.min(max, a.units));
-        if (overlay.getChildCount() == 3) overlay.removeViewAt(2);
+    static LinearLayout panel(MainActivity a, FrameLayout overlay) {
         LinearLayout sheet = new LinearLayout(a) {
             @Override protected void onMeasure(int width, int height) {
                 super.onMeasure(width, MeasureSpec.makeMeasureSpec((int)(MeasureSpec.getSize(height) * .78f), MeasureSpec.AT_MOST));
@@ -76,6 +78,15 @@ final class SkuSheet {
         float r = a.dp(20);
         ((GradientDrawable) sheet.getBackground()).setCornerRadii(new float[]{r,r,r,r,0,0,0,0});
         overlay.addView(sheet, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM));
+        return sheet;
+    }
+
+    void show() {
+        a.chosen = sku;
+        int stock = sku.optInt("stock_qty"), max = Math.min(99, stock);
+        a.units = Math.max(1, Math.min(max, a.units));
+        if (overlay.getChildCount() == 3) overlay.removeViewAt(2);
+        LinearLayout sheet = panel(a, overlay);
         LinearLayout head = a.box(true, 16);
         String image = Phase2Tokens.str(sku, "image_url");
         if (image.isEmpty()) image = Phase2Tokens.str(product, "primary_image_url");
@@ -110,16 +121,20 @@ final class SkuSheet {
         if (axes.isEmpty()) group(body, "规格", options);
         else {
             for (String axis : axes) {
-                Map<String,JSONObject> choices = new LinkedHashMap<>();
+                Set<String> values = new LinkedHashSet<>();
+                Map<String,JSONObject> choices = new HashMap<>();
                 String other = axes.get(1 - axes.indexOf(axis));
                 for (JSONObject row : options) {
                     String key = value(row, axis);
+                    values.add(key);
                     JSONObject old = choices.get(key);
                     if (old == null || row.optInt("stock_qty") > 0 &&
                             (old.optInt("stock_qty") == 0 || value(sku, other).equals(value(row, other))))
                         choices.put(key, row);
                 }
-                group(body, axis, choices.values());
+                List<JSONObject> ordered = new ArrayList<>();
+                for (String value : values) ordered.add(choices.get(value));
+                group(body, axis, ordered);
             }
         }
         LinearLayout quantity = a.box(true, 0);

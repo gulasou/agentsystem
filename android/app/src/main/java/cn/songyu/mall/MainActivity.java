@@ -33,6 +33,7 @@ import java.util.function.Consumer;
 
 import static android.view.ViewGroup.LayoutParams.*;
 import static cn.songyu.mall.Api.*;
+import static cn.songyu.mall.CustomerPages.*;
 
 public class MainActivity extends Activity {
     static final int INK = 0xff182f28, GREEN = 0xff215b46, LIGHT = 0xffe5eee6,
@@ -42,6 +43,10 @@ public class MainActivity extends Activity {
     final ExecutorService network = Executors.newFixedThreadPool(2);
     final Handler handler = new Handler(Looper.getMainLooper());
     final Map<String, JSONObject> products = new LinkedHashMap<>();
+    CustomerPages customer = new CustomerPages(this);
+    Coupons coupons = new Coupons(this);
+    Reviews reviews = new Reviews(this);
+    boolean fromFavorites;
     final ShoppingCart cart = new ShoppingCart(this);
     final List<String> categories = new ArrayList<>();
     String category = "", sort = "default";
@@ -149,6 +154,10 @@ public class MainActivity extends Activity {
 
     void resetPrivate(boolean switched) {
         if (switched) photos.clear();
+        customer = new CustomerPages(this);
+        coupons = new Coupons(this);
+        reviews = new Reviews(this);
+        fromFavorites = false;
         sheet = null;
         chosen = null;
         units = 1;
@@ -190,14 +199,29 @@ public class MainActivity extends Activity {
     }
 
     void request(String method, String path, JSONObject body, Consumer<JSONObject> done, Consumer<Api.Failure> failed) {
+        request(method, path, body, null, done, failed);
+    }
+
+    @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == Reviews.PICK && result == RESULT_OK && data != null) reviews.upload(data.getData());
+    }
+
+    void request(String method, String path, JSONObject body, android.net.Uri image,
+                 Consumer<JSONObject> done, Consumer<Api.Failure> failed) {
         Api source = api;
         String token = path.startsWith("/chat") ? conversation : path.startsWith("/tickets/") ? ticketToken :
                 path.equals(PREVIEW) ? prefs.getString("customer", "") : "";
         network.execute(() -> {
             try {
-                JSONObject response = source.call(method, path, body, token);
+                JSONObject response;
+                if (image == null) response = source.call(method, path, body, token);
+                else try (var input = getContentResolver().openInputStream(image)) {
+                    if (input == null) throw new IOException();
+                    response = source.upload(input);
+                }
                 handler.post(() -> { if (api == source) done.accept(response); });
-            } catch (IOException | JSONException e) {
+            } catch (IOException | JSONException | SecurityException e) {
                 Api.Failure failure = Api.Failure.from(e);
                 handler.post(() -> {
                     if (api != source) return;
@@ -484,7 +508,7 @@ public class MainActivity extends Activity {
         input = null;
         root.removeAllViews();
         warning = null;
-        boolean compact = screen.equals(ACCOUNT) || screen.equals(CashierScreens.CASHIER)
+        boolean compact = CustomerPages.owns(screen) || screen.equals(ACCOUNT) || screen.equals(CashierScreens.CASHIER)
                 || screen.equals(CashierScreens.PAY_RESULT) || screen.equals(LogisticsScreen.LOGISTICS);
         LinearLayout top = box(true, 14);
         if (compact) top.setPadding(dp(16), 0, dp(16), 0);
@@ -508,7 +532,8 @@ public class MainActivity extends Activity {
         TextView heading = label(title, compact ? 18 : 20, INK, true);
         heading.setMaxLines(2);
         flex(top, heading);
-        if (screen.isEmpty() && (tab == 0 || tab == 2)) {
+        if (CustomerPages.owns(screen)) customer.title(top);
+        else if (screen.isEmpty() && (tab == 0 || tab == 2)) {
             if (tab == 0) top.addView(button("切换店铺", false, this::switchStore));
             else if (user != null) top.addView(button("刷新", false, () -> loadOrders(1)));
             gap(top, 6);
@@ -561,6 +586,8 @@ public class MainActivity extends Activity {
             case ACCOUNT -> account();
             case ADDR -> addressList();
             case EDIT -> addressForm();
+            case CENTER, WALLET, FAVORITES, REVIEWS -> customer.render();
+            case COMPOSE -> reviews.compose();
             case PRODUCT -> details();
             case CHECKOUT -> confirmation();
             case ORDER -> OrderDetailScreen.render(this);
@@ -602,6 +629,8 @@ public class MainActivity extends Activity {
         if (busy) return;
         sheet = null;
         cart.direct = null;
+        coupons.reset();
+        fromFavorites = false;
         tab = index;
         detail = null;
         choosing = false;
@@ -746,6 +775,8 @@ public class MainActivity extends Activity {
             if ((resume.equals(CHECKOUT) || choosing) && cart.selected().isEmpty()) go(1);
             else if (resume.equals(CHECKOUT) || resume.equals(ADDR)) loadAddresses(resume);
             else if (resume.equals(ACCOUNT)) show(ACCOUNT);
+            else if (resume.equals(PRODUCT) && detail != null) openProduct(detail, false);
+            else if (resume.equals(CENTER) || resume.equals(WALLET) || resume.equals(FAVORITES)) customer.open(resume);
             else if (tab == 1) show("");
             else go(tab);
             if (offline) refresh();
@@ -765,6 +796,15 @@ public class MainActivity extends Activity {
         addresses.setGravity(Gravity.CENTER_VERTICAL);
         addresses.setOnClickListener(v -> { choosing = false; loadAddresses(ADDR); });
         settings.addView(addresses, MATCH_PARENT, dp(48));
+        divider(settings, 0xffeceee9);
+        LinearLayout links = box(true, 0);
+        for (String title : new String[]{CENTER, WALLET, FAVORITES}) {
+            TextView link = label(title, 13, GREEN, true);
+            link.setGravity(Gravity.CENTER);
+            link.setOnClickListener(v -> customer.open(title));
+            flex(links, link);
+        }
+        settings.addView(links, MATCH_PARENT, dp(48));
         divider(settings, 0xffeceee9);
         LinearLayout version = box(true, 0);
         flex(version, label("当前版本", 14, INK, false));
@@ -901,7 +941,11 @@ public class MainActivity extends Activity {
             addresses.addAll(rows);
             selected = rows.isEmpty() ? null : rows.get(0);
             for (JSONObject row : rows) if (addressId.equals(row.optString("id"))) selected = row;
-            if (target.equals(CHECKOUT) && selected != null) selectAddress(selected);
+            if (target.equals(CHECKOUT) && !cart.selected().isEmpty()) {
+                if (selected != null) selectAddress(selected);
+                coupons.preview();
+                return;
+            }
             render();
         }, e -> { if (navigation == current) failedPage(e); });
     }
@@ -945,7 +989,7 @@ public class MainActivity extends Activity {
                     outline(card, TINT, GREEN, 16);
                     card.addView(label("✓ 已选中", 12, GREEN, true));
                 }
-                card.setOnClickListener(v -> { selectAddress(a); show(CHECKOUT); });
+                card.setOnClickListener(v -> { selectAddress(a); loadAddresses(CHECKOUT); });
             }
             addressInfo(card, a);
             LinearLayout row = box(true, 0);
@@ -1113,6 +1157,12 @@ public class MainActivity extends Activity {
         clear.setOnClickListener(v -> { query.setText(""); filter = ""; catalog(1); });
         search.addView(clear, dp(20), dp(20));
         page.addView(search, MATCH_PARENT, dp(40));
+        LinearLayout perks = box(true, 0);
+        gap(page, 8);
+        perks.addView(customer.link(CENTER, () -> customer.open(CENTER)), WRAP_CONTENT, dp(28));
+        gap(perks, 8);
+        perks.addView(customer.link(WALLET, () -> customer.open(WALLET)), WRAP_CONTENT, dp(28));
+        page.addView(perks);
         gap(page, 10);
         HorizontalScrollView strip = new HorizontalScrollView(this);
         strip.setHorizontalScrollBarEnabled(false);
@@ -1293,14 +1343,23 @@ public class MainActivity extends Activity {
         detail = code;
         chosen = null;
         units = 1;
-        if (!choose) show(PRODUCT);
+        if (!choose) {
+            if (!CustomerPages.owns(screen) || FAVORITES.equals(screen)) fromFavorites = FAVORITES.equals(screen);
+            coupons.offers.clear();
+            reviews.productReviews = null;
+            show(PRODUCT);
+        }
         if (offline) return;
         int current = ++navigation;
         requestProduct(code, data -> {
             if (current != navigation) return;
             products.put(code, data);
             if (choose) showSheet(data);
-            else render();
+            else {
+                render();
+                coupons.loadOffers(current, 1);
+                reviews.load(current);
+            }
         }, e -> {
             if (current != navigation) return;
             if (e.status == 404) { products.remove(code); go(0); }
@@ -1376,7 +1435,11 @@ public class MainActivity extends Activity {
             price.addView(label("已售 " + p.optInt("sold_count") + " 件", 11, FAINT, false));
             info.addView(price);
         }
-        info.addView(label(title, 17, INK, true));
+        if (!offline) coupons.strip(info);
+        LinearLayout heading = box(true, 0);
+        flex(heading, label(title, 17, INK, true));
+        if (!offline) customer.toggle(heading, p);
+        info.addView(heading);
         if (!p.optString("category").isEmpty()) info.addView(tag(p.optString("category"), TINT, GREEN), WRAP_CONTENT, WRAP_CONTENT);
         if (!p.optString("summary").isEmpty()) info.addView(label(p.optString("summary"), 13, MUTED, false));
         if (!offline) {
@@ -1391,14 +1454,23 @@ public class MainActivity extends Activity {
             entry.addView(label("›", 18, FAINT, false));
             entry.setOnClickListener(v -> showSheet(p));
             content.addView(entry);
+            reviews.preview(content, p);
+            gap(content, 12);
+            LinearLayout links = box(true, 0);
+            links.addView(customer.link(CENTER, () -> customer.open(CENTER)), WRAP_CONTENT, dp(30));
+            gap(links, 8);
+            links.addView(customer.link(WALLET, () -> customer.open(WALLET)), WRAP_CONTENT, dp(30));
+            content.addView(links);
         }
         LinearLayout actions = Phase2Ui.stickyBar(this);
         actions.addView(button("咨询客服", false, () -> ask("介绍一下" + title)));
         gap(actions, 8);
-        flex(actions, action(sold ? "暂时缺货" : "加入购物车", () -> {
+        TextView add = action(sold ? "暂时缺货" : "加入购物车", () -> {
             if (chosen == null && p.optBoolean("has_multi_sku")) showSheet(p);
             else cart.add(p, chosen, units);
-        }, !sold && !offline));
+        }, !sold && !offline);
+        if (add.isEnabled()) { round(add, LIGHT, 24); add.setTextColor(GREEN); }
+        flex(actions, add);
         if (!sold && !offline) {
             gap(actions, 8);
             flex(actions, button("立即购买", true, () -> showSheet(p)));
@@ -1426,7 +1498,7 @@ public class MainActivity extends Activity {
         return name.isEmpty() ? "" : "规格：" + name;
     }
 
-    void line(LinearLayout card, String url, String title, String spec, long unit, int qty, String issue) {
+    LinearLayout line(LinearLayout card, String url, String title, String spec, long unit, int qty, String issue) {
         LinearLayout row = box(true, 4);
         if (!issue.isEmpty()) round(row, PINK, 10);
         row.addView(photos.view(url, 56, false, 10), dp(56), dp(56));
@@ -1441,6 +1513,7 @@ public class MainActivity extends Activity {
         if (!issue.isEmpty()) info.addView(label(issue, 12, RED, true));
         flex(row, info);
         card.addView(row);
+        return row;
     }
 
     void pair(LinearLayout card, String key, String value) {
@@ -1482,12 +1555,14 @@ public class MainActivity extends Activity {
         }
         if (sum < 0) { page.addView(label("订单金额超出范围", 14, RED, true)); return; }
         LinearLayout totals = card();
-        pair(totals, "商品金额", money(sum));
-        pair(totals, "运费", "免运费");
-        pair(totals, "应付金额", money(sum));
+        coupons.entry(totals);
+        sum = coupons.subtotal(sum);
+        long payable = sum - coupons.discount();
+        valid &= payable >= 1;
+        coupons.totals(totals, sum, coupons.discount(), Phase2Tokens.str(coupons.selected, "coupon_name"), 0, Math.max(1, payable));
         page.addView(label("提交后将为你锁定库存，请在 30 分钟内完成支付", 12, MUTED, false));
         LinearLayout actions = bar();
-        flex(actions, amount(sum, 22, false));
+        flex(actions, amount(Math.max(1, payable), 22, false));
         TextView submit = action("提交订单（待支付）", this::checkout, valid);
         actions.addView(submit, dp(178), WRAP_CONTENT);
         if (placing) progress(submit, "正在提交订单…");
@@ -1506,18 +1581,27 @@ public class MainActivity extends Activity {
         return digest(values);
     }
 
-    JSONObject checkoutBody() {
+    JSONArray checkoutItems() {
         JSONArray items = new JSONArray();
-        JSONArray quantities = new JSONArray();
-        // TreeMap keeps the same SKU order across restarts. Price corrections retain the request ID.
         for (JSONObject row : cart.selected()) {
             String sku = row.optString("sku_id");
-            quantities.put(sku).put(row.optInt("qty"));
             items.put(json("product_code", row.optString("product_code"), "sku_id", sku,
                     "qty", row.optInt("qty"), "expected_unit_price_cents", row.optLong("unit_price_cents")));
         }
+        return items;
+    }
+
+    String quantityDigest() {
+        JSONArray quantities = new JSONArray();
+        for (JSONObject row : cart.selected()) quantities.put(row.optString("sku_id")).put(row.optInt("qty"));
+        return digest(quantities);
+    }
+
+    JSONObject checkoutBody() {
         String key = scope() + ":request";
-        String contents = digest(quantities);
+        String quantities = quantityDigest();
+        String contents = quantities;
+        if (coupons.selected != null) contents += ":" + coupons.selected.optString("id") + ":" + coupons.discount();
         String id = prefs.getString(key, null);
         boolean newRequest = id == null || !contents.equals(prefs.getString(key + ":items", ""))
                 || !addressId.equals(prefs.getString(key + ":address", ""));
@@ -1529,7 +1613,12 @@ public class MainActivity extends Activity {
             prefs.edit().putString(key, id).putString(key + ":address", addressId)
                     .putString(key + ":items", contents).putString(key + ":snapshot", current).apply();
         }
-        return json("client_request_id", id, "address_id", addressId, "items", items);
+        JSONObject body = json("client_request_id", id, "address_id", addressId, "items", checkoutItems());
+        if (coupons.selected != null) {
+            put(body, "user_coupon_id", coupons.selected.optString("id"));
+            put(body, "expected_coupon_discount_cents", coupons.discount());
+        }
+        return body;
     }
 
     void checkout() {
@@ -1543,7 +1632,8 @@ public class MainActivity extends Activity {
             placing = busy = false;
             for (JSONObject row : cart.selected()) cart.rows.remove(row.optString("sku_id"));
             cart.direct = null;
-            prefs.edit().remove(key + ":retry").remove(scope() + ":address").remove(key).remove(key + ":address")
+            coupons.reset();
+            prefs.edit().remove(key + ":quantities").remove(key + ":coupon").remove(key + ":retry").remove(scope() + ":address").remove(key).remove(key + ":address")
                     .remove(key + ":items").remove(key + ":snapshot").apply();
             addressId = "";
             choosing = false;
@@ -1561,10 +1651,19 @@ public class MainActivity extends Activity {
             refresh();
         }, e -> {
             placing = busy = false;
-            if (NetworkIssue.from(e) != null) {
+            if (NetworkIssue.from(e) != null || e.status >= 500) {
+                prefs.edit().putString(key + ":retry", new JSONArray(cart.selected()).toString())
+                        .putString(key + ":quantities", quantityDigest())
+                        .putString(key + ":coupon", coupons.selected == null ? "{}" : coupons.selected.toString()).apply();
                 render();
-                prefs.edit().putString(key + ":retry", new JSONArray(cart.selected()).toString()).apply();
                 error(e, this::checkout);
+                return;
+            }
+            prefs.edit().remove(key + ":retry").remove(key + ":coupon").remove(key + ":quantities").apply();
+            if (e.status == 409 && e.code.startsWith("COUPON_")) {
+                coupons.reset();
+                toast("所选优惠券已失效或不可用，已为你重新核算金额");
+                coupons.preview();
                 return;
             }
             String title = Phase2Tokens.errorMessage(e), message = "", button = "我知道了";
@@ -1596,6 +1695,10 @@ public class MainActivity extends Activity {
                 case "DUPLICATE_REQUEST_CONFLICT" -> title = "订单信息已变更，请刷新确认后重新提交";
             }
             render();
+            if (e.code.equals("PRICE_CHANGED")) {
+                coupons.reset();
+                coupons.preview();
+            }
             if (message.isEmpty()) toast(title);
             else new AlertDialog.Builder(this).setTitle(title).setMessage(message)
                     .setPositiveButton(button, (d,w) -> {
@@ -1882,9 +1985,19 @@ public class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (busy || (reading && refreshingPage)) return;
+        if (cart.modal != null) { cart.closeModal(); return; }
+        if (coupons.overlay != null) { coupons.close(); return; }
         if (sheet != null) { sheet.close(); return; }
         if (ServiceUrl.SWITCH && screen.equals(DebugEnvScreen.TITLE)) { show(ACCOUNT); return; }
         switch (screen) {
+            case COMPOSE -> show(ORDER);
+            case REVIEWS -> show(PRODUCT);
+            case CENTER, WALLET -> {
+                if (PRODUCT.equals(customer.origin)) openProduct(detail, false);
+                else show(customer.origin);
+            }
+            case FAVORITES -> show(ACCOUNT);
+            case PRODUCT -> { if (fromFavorites) customer.open(FAVORITES); else go(0); }
             case EDIT -> show(ADDR);
             case ADDR -> { if (choosing) loadAddresses(CHECKOUT); else show(ACCOUNT); }
             case CHECKOUT -> go(1);

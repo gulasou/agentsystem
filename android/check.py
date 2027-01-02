@@ -60,6 +60,7 @@ with tempfile.TemporaryDirectory(prefix="songyu-p4-") as tmp, socket.socket() as
     webhook_secret = secrets.token_hex(32)
     os.environ.update(RAG_MERCHANT_DB=str(Path(tmp) / "merchant.db"),
                       RAG_TICKETS_DB=str(Path(tmp) / "tickets.db"),
+                      RAG_MEDIA_DIR=str(Path(tmp) / "media"),
                       RAG_AGENT_TOKEN=admin_password,
                       RAG_PAYMENT_WEBHOOK_SECRET=webhook_secret,
                       RAG_PAYMENT_SANDBOX_ENABLED="1",
