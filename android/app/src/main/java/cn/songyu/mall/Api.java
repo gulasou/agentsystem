@@ -49,6 +49,15 @@ class Api {
     }
 
     JSONObject call(String method, String path, JSONObject body, String credential) throws IOException, JSONException {
+        return send(method, path, body, credential, null);
+    }
+
+    JSONObject upload(java.io.InputStream image) throws IOException, JSONException {
+        return send("POST", shop + "/review-images", null, "", image);
+    }
+
+    private JSONObject send(String method, String path, JSONObject body, String credential,
+                            java.io.InputStream image) throws IOException, JSONException {
         if (!ServiceUrl.valid(baseUrl)) throw new IOException();
         boolean ticket = path.startsWith("/tickets/");
         boolean chat = path.startsWith("/chat");
@@ -62,6 +71,9 @@ class Api {
         conn.setConnectTimeout(probe ? 5000 : 4000);
         conn.setReadTimeout(probe ? 5000 : path.equals("/chat") ? 70000 : 10000);
         if (!bearer.isEmpty() && (path.startsWith(CUSTOMER + "/") || path.startsWith(shop + "/orders")
+                || path.startsWith(shop + "/coupons") || path.startsWith(shop + "/customer/coupons")
+                || path.startsWith(shop + "/favorites") || path.equals(shop + "/review-images")
+                || path.startsWith(shop + "/products/") && !path.contains("/reviews?")
                 || path.startsWith(shop + "/cart") || path.startsWith(shop + "/after-sales")
                 || (BuildConfig.DEBUG && path.startsWith("/api/v1/sandbox/payments/"))
                 || path.equals("/chat") || path.equals("/tickets")))
@@ -70,7 +82,19 @@ class Api {
         if (path.equals(PREVIEW)) conn.setRequestProperty("X-Device-Id", credential);
         if (chat && !credential.isEmpty()) conn.setRequestProperty("X-Conversation-Token", credential);
         try {
-            if (body != null) {
+            if (image != null) {
+                String boundary = java.util.UUID.randomUUID().toString();
+                conn.setDoOutput(true);
+                conn.setChunkedStreamingMode(8192);
+                conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"review\""
+                            + "\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    byte[] buffer = new byte[8192];
+                    for (int n; (n = image.read(buffer)) != -1;) out.write(buffer, 0, n);
+                    out.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.US_ASCII));
+                }
+            } else if (body != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
                 try (OutputStream out = conn.getOutputStream()) {
@@ -79,6 +103,7 @@ class Api {
             }
             int status = conn.getResponseCode();
             if (status == 503 || (probe && status != 200)) throw new Failure(status, json());
+            if (path.equals(shop + "/cart/merge") && status < 300 && status != 200) throw new Failure(status, json());
             if (status == 204) return json();
             var stream = status < 300 ? conn.getInputStream() : conn.getErrorStream();
             if (stream == null) throw new Failure(status, json());

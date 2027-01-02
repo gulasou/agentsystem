@@ -1,5 +1,6 @@
 """Customer carts scoped to the resolved store and authenticated account."""
 from contextlib import contextmanager
+import json
 from typing import Annotated
 
 from fastapi import APIRouter
@@ -39,6 +40,7 @@ class LocalItem(CartBody):
 
 class Merge(CartBody):
     items: list[LocalItem] = Field(max_length=100)
+    merge_request_id: str | None = Field(None, min_length=1, max_length=128, pattern=r'^\S+$')
 
 
 @contextmanager
@@ -154,6 +156,15 @@ def merge(store_id: str, user: User, body: Merge):
     warnings = []
     merged = 0
     with write() as db:
+        if body.merge_request_id:
+            key = (store_key(), user, body.merge_request_id)
+            digest = merchant.session_digest(body.model_dump_json(include={'items'})).hex()
+            prior = db.execute('''SELECT payload_hash,response_json FROM cart_merge_logs
+                                  WHERE store_id=? AND customer_id=? AND merge_request_id=?''', key).fetchone()
+            if prior:
+                if prior['payload_hash'] != digest:
+                    fail(409, 'DUPLICATE_REQUEST_CONFLICT', '合并内容已变更，请重新提交')
+                return dict(**json.loads(prior['response_json']), cart=contents(db, user), idempotent_replay=True)
         for item in body.items:
             sku_id = item.sku_id or catalog.default_id(db, item.product_code)
             row = lookup(db, user, sku_id)
@@ -172,4 +183,8 @@ def merge(store_id: str, user: User, body: Merge):
             if reason:
                 warnings.append(dict(product_code=item.product_code, sku_id=sku_id, sku_name=name, reason=reason,
                                      requested_qty=requested, final_qty=qty))
-        return dict(merged_count=merged, warnings=warnings, cart=contents(db, user))
+        result = dict(merged_count=merged, warnings=warnings)
+        if body.merge_request_id:
+            db.execute('''INSERT INTO cart_merge_logs(store_id,customer_id,merge_request_id,payload_hash,response_json,created_at)
+                          VALUES(?,?,?,?,?,?)''', (*key, digest, json.dumps(result), now()))
+        return dict(**result, cart=contents(db, user), idempotent_replay=False)

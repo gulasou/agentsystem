@@ -20,9 +20,11 @@ def _db_path(db_path: str | Path | None = None) -> Path:
 
 
 def initialize(db_path):
+    from migration import SCHEMA_VERSION
+
     with closing(_connect(db_path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("PRAGMA user_version=5")
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:

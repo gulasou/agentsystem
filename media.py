@@ -15,7 +15,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from catalog import PRODUCT, require_product
-from customer import fail
+from customer import User, fail
 import merchant
 from migration import now
 import production
@@ -45,7 +45,9 @@ def download(store_id: str, file_name: str, request: Request):
         raise HTTPException(404, '图片不存在')
     path = location(store_id, file_name)
     with merchant.database() as db:
-        image = db.execute('SELECT sha256,mime_type FROM product_images WHERE file_name=?', (file_name,)).fetchone()
+        image = db.execute('''SELECT sha256,mime_type FROM product_images WHERE file_name=?
+                              UNION ALL SELECT sha256,mime_type FROM review_images WHERE store_id=? AND file_name=?''',
+                           (file_name, store_id, file_name)).fetchone()
     if not image or not path.is_file():
         raise HTTPException(404, '图片不存在')
     return FileResponse(path, media_type=image['mime_type'], headers={
@@ -102,6 +104,28 @@ UPLOAD = {'requestBody': {'required': True, 'content': {'multipart/form-data': {
 
 @admin.post('', status_code=201, openapi_extra=UPLOAD)
 async def upload(store_id: str, code: str, request: Request):
+    return await receive_image(store_id, request, code=code)
+
+
+@router.post('/api/v1/stores/{store_id}/review-images', status_code=201, openapi_extra={
+    'requestBody': {'required': True, 'content': {'multipart/form-data': {'schema': {
+        'type': 'object', 'required': ['file'], 'properties': {'file': {'type': 'string', 'format': 'binary'}}}}}}})
+async def upload_review_image(store_id: str, user: User, request: Request):
+    def authorize():
+        with merchant.database() as db:
+            require_completed(db, store_id, user)
+
+    await run_in_threadpool(authorize)
+    return await receive_image(store_id, request, user=user)
+
+
+def require_completed(db, store, user):
+    if not db.execute('''SELECT 1 FROM orders WHERE store_id=? AND customer_id=?
+                         AND status='COMPLETED' LIMIT 1''', (store, user)).fetchone():
+        fail(409, 'ORDER_NOT_REVIEWABLE', '确认收货后才可上传晒单图')
+
+
+async def receive_image(store_id, request, code=None, user=None):
     try:
         limit = production.media_limit()
     except ValueError:
@@ -127,16 +151,18 @@ async def upload(store_id: str, code: str, request: Request):
         file = form.get('file')
         if not isinstance(file, UploadFile):
             fail(400, 'INVALID_IMAGE_FORMAT', '缺少图片文件')
+        if user and set(form) != {'file'}:
+            fail(422, 'INVALID_IMAGE_FORMAT', '请只上传一张晒单图')
         try:
             options = UploadOptions(**{key: value for key, value in form.items() if key != 'file'})
         except ValidationError:
             fail(422, 'INVALID_IMAGE_FORMAT', '请检查主图与排序参数')
-        return await run_in_threadpool(store_image, store_id, code, file, options)
+        return await run_in_threadpool(store_image, store_id, code, file, options, user)
     finally:
         await form.close()
 
 
-def store_image(store, code, upload, options):
+def store_image(store, code, upload, options, user=None):
     stream = upload.file
     try:
         with Image.open(stream, formats=list(FORMATS)) as image:
@@ -150,7 +176,7 @@ def store_image(store, code, upload, options):
     stream.seek(0)
     digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     stream.seek(0)
-    name, identifier = uuid4().hex + '.' + ext, 'img_' + secrets.token_hex(8)
+    name, identifier = uuid4().hex + '.' + ext, ('rimg_' if user else 'img_') + secrets.token_hex(8)
     path = location(store, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     url = f'/api/v1/stores/{store}/media/{name}'
@@ -161,6 +187,13 @@ def store_image(store, code, upload, options):
             shutil.copyfileobj(stream, output)
         with merchant.database() as db:
             db.execute('BEGIN IMMEDIATE')
+            if user:
+                require_completed(db, store, user)
+                db.execute('''INSERT INTO review_images(id,store_id,customer_id,file_name,url,mime_type,
+                              size_bytes,width,height,sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+                           (identifier, store, user, name, url, mime, upload.size, width, height, digest, now()))
+                return dict(image=dict(id=identifier, url=url, mime_type=mime, size_bytes=upload.size,
+                                       width=width, height=height))
             require_product(db, code)
             existing = images(db, code)
             if len(existing) >= 10:

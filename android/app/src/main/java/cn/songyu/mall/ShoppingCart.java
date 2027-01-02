@@ -1,5 +1,6 @@
 package cn.songyu.mall;
 
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.view.Gravity;
 import android.view.View;
@@ -20,7 +21,8 @@ final class ShoppingCart {
     final Map<String,JSONObject> rows = new TreeMap<>();
     JSONArray invalid = new JSONArray();
     JSONObject direct;
-    boolean warning, pending;
+    boolean warning, pending, dismissed;
+    FrameLayout modal;
 
     ShoppingCart(MainActivity a) { this.a = a; }
 
@@ -51,8 +53,12 @@ final class ShoppingCart {
         rows.clear();
         invalid = new JSONArray();
         direct = null;
-        warning = pending = false;
+        modal = null;
+        dismissed = warning = pending = false;
         if (a.user == null) read(local());
+        // A cold start or store switch may never reach sync if the catalog request fails.
+        else if (a.prefs.contains(a.scope() + ":mergeBody") && a.prefs.contains(local()))
+            claim(new JSONArray());
     }
 
     void migrate(JSONArray catalog) {
@@ -94,19 +100,20 @@ final class ShoppingCart {
         return sum;
     }
 
-    private Set<String> appendLegacy(JSONArray items, JSONArray catalog) {
-        if (a.prefs.contains(a.scope() + ":legacyMerging")) return Collections.emptySet();
+    private void appendLegacy(JSONArray items, JSONArray catalog, SharedPreferences.Editor edit) {
+        Set<String> active = a.prefs.getStringSet(a.scope() + ":legacyMerging", Collections.emptySet());
         String prefix = a.scope() + ":cart:";
         Map<String, JSONObject> legacy = new HashMap<>();
         for (var entry : a.prefs.getAll().entrySet()) {
-            if (items.length() >= 100) break;
             if (!entry.getKey().startsWith(prefix) || !(entry.getValue() instanceof Integer qty) || qty <= 0) continue;
             String code = entry.getKey().substring(prefix.length());
-            JSONObject row = json("product_code", code, "qty", Math.min(99, qty), "selected", true);
+            if (active.contains(code)) continue;
+            JSONObject row = json("product_code", code, "qty", Math.min(99, qty), "selected", true, "legacy", true);
             legacy.put(code, row);
             items.put(row);
+            edit.remove(entry.getKey());
         }
-        if (legacy.isEmpty()) return Collections.emptySet();
+        if (legacy.isEmpty()) return;
         // On sign-in the catalog can be paged. The server resolves omitted SKU IDs to the default.
         if (catalog == null) catalog = new JSONArray(a.products.values());
         for (int i = 0; i < catalog.length(); i++) {
@@ -114,33 +121,95 @@ final class ShoppingCart {
             JSONObject row = legacy.get(p.optString("code"));
             if (row != null) put(row, "sku_id", p.optString("default_sku_id", null));
         }
-        return legacy.keySet();
+    }
+
+    private JSONArray saved(String key) {
+        try { return new JSONArray(a.prefs.getString(key, "[]")); }
+        catch (JSONException ignored) { return new JSONArray(); }
+    }
+
+    private boolean claim(JSONArray catalog) {
+        String key = a.scope() + ":mergeQueue";
+        JSONArray queue = saved(key), guest = saved(local());
+        int before = queue.length();
+        var edit = a.prefs.edit().remove(local());
+        for (int i = 0; i < guest.length(); i++) queue.put(guest.optJSONObject(i));
+        appendLegacy(queue, catalog, edit);
+        if (queue.length() == before && !a.prefs.contains(local())) return true;
+        if (queue.length() > 0) edit.putString(key, queue.toString());
+        return persist(edit);
     }
 
     void sync(Runnable done) { sync(null, done); }
 
     void sync(JSONArray catalog, Runnable done) {
         if (pending) return;
-        JSONArray guest;
-        try { guest = new JSONArray(a.prefs.getString(local(), "[]")); }
-        catch (JSONException ignored) { guest = new JSONArray(); }
-        String marker = a.scope() + ":merging";
+        dismissed = false;
+        if (a.prefs.contains(a.scope() + ":mergeBody")) {
+            // Claim new rows without changing the key or payload of an unacknowledged write.
+            if (!claim(catalog)) done.run();
+            else if (a.prefs.getBoolean(a.scope() + ":mergeRejected", false)) retry(done);
+            else request("GET", "", null, done);
+            return;
+        }
+        JSONArray queue = saved(local());
+        var edit = a.prefs.edit().remove(local());
+        appendLegacy(queue, catalog, edit);
+        if (queue.length() == 0) request("GET", "", null, done);
+        else promote(edit, queue, done);
+    }
+
+    private boolean persist(SharedPreferences.Editor edit) {
+        if (edit.commit()) return true;
+        a.toast("本地购物车保存失败，请稍后重试");
+        return false;
+    }
+
+    private void promote(SharedPreferences.Editor edit, JSONArray queue, Runnable done) {
+        String scope = a.scope();
+        JSONArray guest = new JSONArray(), legacy = new JSONArray(), rest = new JSONArray();
+        for (int i = 0; i < queue.length(); i++) {
+            JSONObject row = queue.optJSONObject(i);
+            if (i >= 100) rest.put(row);
+            else if (row.optBoolean("legacy")) legacy.put(row);
+            else guest.put(row);
+        }
+        if (rest.length() == 0) edit.remove(scope + ":mergeQueue");
+        else edit.putString(scope + ":mergeQueue", rest.toString());
         JSONArray items = new JSONArray();
         for (int i = 0; i < guest.length(); i++) {
             JSONObject row = guest.optJSONObject(i);
             items.put(json("product_code", row.optString("product_code"), "sku_id", row.optString("sku_id"),
                     "qty", row.optInt("qty"), "selected", row.optBoolean("selected")));
         }
-        Set<String> legacy = appendLegacy(items, catalog);
-        if (items.length() == 0) {
-            request("GET", "", null, done);
-            return;
+        Set<String> codes = new HashSet<>();
+        for (int i = 0; i < legacy.length(); i++) {
+            JSONObject row = legacy.optJSONObject(i);
+            row.remove("legacy");
+            String code = row.optString("product_code");
+            codes.add(code);
+            edit.putInt(scope + ":cart:" + code, row.optInt("qty"));
+            items.put(row);
         }
-        // Merge is additive. Keep the original account keys locked until the response is known.
-        var edit = a.prefs.edit().putString(marker, guest.toString()).remove(local());
-        if (!legacy.isEmpty()) edit.putStringSet(a.scope() + ":legacyMerging", legacy);
-        edit.apply();
-        request("POST", "/merge", json("items", items), done, legacy);
+        // Freeze the ordered request with its key before the first additive write.
+        JSONObject body = json("items", items, "merge_request_id", UUID.randomUUID().toString());
+        edit.putString(scope + ":merging", guest.toString()).putString(scope + ":mergeBody", body.toString());
+        if (!codes.isEmpty()) edit.putStringSet(scope + ":legacyMerging", codes);
+        if (persist(edit)) request("POST", "/merge", body, done, codes);
+        else done.run();
+    }
+
+    private JSONObject batch() {
+        try { return new JSONObject(a.prefs.getString(a.scope() + ":mergeBody", "{}")); }
+        catch (JSONException e) { return json(); }
+    }
+
+    private void retry(Runnable done) {
+        JSONObject body = batch();
+        if (pending || !body.has("merge_request_id")) return;
+        a.prefs.edit().remove(a.scope() + ":mergeRejected").apply();
+        Set<String> legacy = a.prefs.getStringSet(a.scope() + ":legacyMerging", Collections.emptySet());
+        request("POST", "/merge", body, done, new HashSet<>(legacy));
     }
 
     private void request(String method, String path, JSONObject body, Runnable done) {
@@ -152,10 +221,12 @@ final class ShoppingCart {
         pending = true;
         a.request(method, a.api.shop + "/cart" + path, body, data -> {
             pending = false;
+            SharedPreferences.Editor edit = null;
             if (path.equals("/merge")) {
-                var edit = a.prefs.edit().remove(a.scope() + ":merging");
+                edit = a.prefs.edit().remove(a.scope() + ":merging").remove(a.scope() + ":mergeBody")
+                        .remove(a.scope() + ":mergeRejected");
                 JSONArray warnings = data.optJSONArray("warnings");
-                warning = warnings.length() > 0;
+                warning |= warnings.length() > 0;
                 if (!legacy.isEmpty()) {
                     edit.remove(a.scope() + ":legacyMerging");
                     for (int i = 0; i < warnings.length(); i++) {
@@ -165,7 +236,6 @@ final class ShoppingCart {
                     if (data.optInt("merged_count", 1) > 0)
                         for (String code : legacy) edit.remove(a.scope() + ":cart:" + code);
                 }
-                edit.apply();
             }
             JSONObject cart = data.has("cart") ? data.optJSONObject("cart") : data;
             rows.clear();
@@ -178,19 +248,25 @@ final class ShoppingCart {
             if (method.equals("GET") && rows.isEmpty() && invalid.length() == 0)
                 read(a.scope() + ":request:retry");
             else if (!method.equals("GET")) a.prefs.edit().remove(a.scope() + ":request:retry").apply();
+            if (edit != null) {
+                JSONArray queue = saved(a.scope() + ":mergeQueue");
+                if (queue.length() > 0) {
+                    promote(edit, queue, done);
+                    return;
+                }
+                edit.apply();
+            }
             done.run();
         }, e -> {
             pending = false;
             if (path.equals("/merge")) {
-                String marker = a.scope() + ":merging";
                 if (e.status >= 400 && e.status < 500) {
-                    var edit = a.prefs.edit().remove(marker);
-                    if (!legacy.isEmpty()) edit.remove(a.scope() + ":legacyMerging");
-                    String guest = a.prefs.getString(marker, "[]");
-                    if (!guest.equals("[]")) edit.putString(local(), guest);
-                    edit.apply();
-                    if (e.status == 401) return; // MainActivity handles session expiry.
-                } else a.toast("合并结果暂未确认，请刷新购物车核对商品");
+                    a.prefs.edit().putBoolean(a.scope() + ":mergeRejected", true).apply();
+                    if (e.status == 401) return;
+                }
+                dismissed = false;
+                done.run();
+                return;
             }
             if (a.reading && a.screen.equals(LOGIN)) { a.reading = false; a.show(""); }
             if (a.loading) done.run();
@@ -272,12 +348,87 @@ final class ShoppingCart {
         parent.addView(tick, a.dp(20), a.dp(20));
     }
 
+    private void recovery() {
+        JSONArray active = batch().optJSONArray("items");
+        if (active == null) return;
+        JSONArray items = saved(a.scope() + ":merging"), queue = saved(a.scope() + ":mergeQueue");
+        for (int i = items.length(); i < active.length(); i++) items.put(active.optJSONObject(i));
+        for (int i = 0; i < queue.length(); i++) items.put(queue.optJSONObject(i));
+        int count = 0;
+        for (int i = 0; i < items.length(); i++) count += items.optJSONObject(i).optInt("qty");
+        LinearLayout box = a.box(false, 10), head = a.box(true, 0), actions = a.box(true, 0);
+        a.outline(box, AMBER, 0xfff0d5a8, 12);
+        head.addView(a.chip("i", 11, WHITE, WARN, 0), a.dp(16), a.dp(16));
+        a.gap(head, 8);
+        a.flex(head, a.label("本地购物车暂未同步（" + count + " 件），可核对明细后重试", 12, WARN, true));
+        TextView close = a.chip("×", 16, WARN, 0, 0);
+        close.setOnClickListener(v -> { dismissed = true; a.render(); });
+        head.addView(close, a.dp(22), a.dp(22));
+        box.addView(head);
+        a.gap(box, 8);
+        a.gap(actions, 24);
+        TextView detail = a.chip("查看明细", 12, WARN, WHITE, 12);
+        a.outline(detail, WHITE, 0xffe5b974, 13);
+        detail.setOnClickListener(v -> { if (!pending) details(items); });
+        actions.addView(detail, WRAP_CONTENT, a.dp(26));
+        a.gap(actions, 8);
+        TextView retry = a.chip("重试同步", 12, WHITE, GREEN, 12);
+        retry.setOnClickListener(v -> {
+            if (pending) return;
+            retry.setEnabled(false);
+            retry.setText("同步中…");
+            retry(() -> {
+                if (!a.prefs.contains(a.scope() + ":mergeBody")) a.toast("本地购物车已安全同步");
+                if (a.tab == 1 && a.screen.isEmpty()) a.render();
+            });
+        });
+        actions.addView(retry, WRAP_CONTENT, a.dp(26));
+        box.addView(actions);
+        a.gap(a.page, 8);
+        a.page.addView(box);
+        a.gap(a.page, 12);
+    }
+
+    void closeModal() { modal = null; a.render(); }
+
+    private void details(JSONArray items) {
+        modal = SkuSheet.overlay(a, this::closeModal);
+        LinearLayout box = a.box(false, 20);
+        a.round(box, WHITE, 20);
+        box.setClickable(true);
+        box.addView(a.label("待同步商品明细", 17, INK, true));
+        ScrollView list = new ScrollView(a);
+        LinearLayout lines = a.box(false, 0);
+        list.addView(lines);
+        box.addView(list, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1));
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            String code = item.optString("product_code");
+            String name = str(item, "product_name");
+            if (name.isEmpty()) name = str(a.products.get(code), "name");
+            String spec = str(item, "sku_name");
+            a.gap(lines, 10);
+            a.divider(lines, LINE);
+            lines.addView(a.label(name.isEmpty() ? code : name, 14, INK, true));
+            a.pair(lines, spec.isEmpty() ? "默认规格" : spec, "× " + item.optInt("qty"));
+        }
+        a.gap(box, 12);
+        box.addView(a.label("关闭提示条不会删除本地商品，重试同步时会保留原有数量。", 12, WARN, false));
+        a.gap(box, 12);
+        box.addView(a.button("我知道了", true, this::closeModal));
+        var params = new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER);
+        params.setMargins(a.dp(28), a.dp(50), a.dp(28), a.dp(50));
+        modal.addView(box, params);
+    }
+
     void render() {
         if (a.user == null) {
             TextView login = a.chip("登录以跨设备同步购物车", 13, GREEN, LIGHT, 12);
             login.setOnClickListener(v -> a.login(""));
             a.page.addView(login, MATCH_PARENT, a.dp(40));
             a.gap(a.page, 12);
+        } else if (!dismissed && a.prefs.contains(a.scope() + ":mergeBody")) {
+            recovery();
         } else if (warning) {
             LinearLayout banner = a.box(true, 10);
             a.outline(banner, AMBER, 0xfff0d5a8, 12);
@@ -292,12 +443,6 @@ final class ShoppingCart {
             a.page.addView(banner);
             a.gap(a.page, 12);
         }
-        if (a.user != null && a.prefs.contains(a.scope() + ":merging")) {
-            TextView hint = a.tag("上次合并结果未确认，请核对购物车后点击关闭", AMBER, WARN);
-            hint.setOnClickListener(v -> { a.prefs.edit().remove(a.scope() + ":merging").apply(); a.render(); });
-            a.page.addView(hint);
-            a.gap(a.page, 10);
-        }
         if (count() == 0) { a.empty("购物车还是空的"); return; }
         for (JSONObject row : rows.values()) valid(row);
         if (invalid.length() > 0) invalidSection();
@@ -309,12 +454,15 @@ final class ShoppingCart {
         caption.setOnClickListener(v -> select(null, !all));
         bar.addView(caption);
         long sum = total();
-        TextView total = a.amount(Math.max(0, sum), 18, false);
+        TextView total = a.amount(Math.max(0, sum), 17, false);
         total.setContentDescription("合计  " + money(sum));
         total.setGravity(Gravity.END);
-        a.gap(bar, 12);
-        bar.addView(a.label("合计", 12, MUTED, false));
-        a.flex(bar, total);
+        LinearLayout right = a.box(true, 0);
+        right.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        right.addView(a.label("合计", 12, MUTED, false));
+        a.gap(right, 5);
+        right.addView(total);
+        a.flex(bar, right);
         a.gap(bar, 10);
         boolean enabled = sum >= 0 && !a.offline && !selected.isEmpty();
         int qty = 0;

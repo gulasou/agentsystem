@@ -90,6 +90,14 @@ def media_limit():
     return int(os.getenv('RAG_MEDIA_MAX_BYTES', '5242880'))
 
 
+def review_window():
+    return int(os.getenv('RAG_REVIEW_WINDOW_DAYS', '30'))
+
+
+def review_limit():
+    return int(os.getenv('RAG_REVIEW_MAX_IMAGES', '3'))
+
+
 def sync_limit():
     return int(os.getenv('RAG_PAYMENT_SYNC_MAX_INTENTS', '5'))
 
@@ -115,7 +123,11 @@ def config_errors(mode):
                 errors.append(name)
         except ValueError:
             errors.append(name)
-    for name, setting, low, high in [('RAG_MEDIA_MAX_BYTES', media_limit, 65536, 10485760),
+    if os.getenv('RAG_COUPON_RETURN_ON_REFUND', '0') not in ('0', '1'):
+        errors.append('RAG_COUPON_RETURN_ON_REFUND')
+    for name, setting, low, high in [('RAG_REVIEW_WINDOW_DAYS', review_window, 0, float('inf')),
+                                     ('RAG_REVIEW_MAX_IMAGES', review_limit, 1, 5),
+                                     ('RAG_MEDIA_MAX_BYTES', media_limit, 65536, 10485760),
                                      ('RAG_PAYMENT_SYNC_MAX_INTENTS', sync_limit, 1, 10)]:
         try:
             if not low <= setting() <= high:
@@ -197,6 +209,7 @@ def preflight(mode):
                     db.execute("SELECT provider_channel,provider_out_trade_no FROM payment_intents LIMIT 0")
                     payment_ownership.intent_index(db)
                     migration.check_catalog(db)
+                    migration.check_mall(db)
                     if role == "main":
                         payment_ownership.reconcile(db, payment_ownership.branches(paths))
                 if role != "main":

@@ -41,6 +41,18 @@ final class Phase2Tokens {
 
     static String errorMessage(String code, String fallback) {
         if (code != null) switch (code) {
+            case "COUPON_CLAIM_LIMIT_REACHED": return "已达每人限领张数";
+            case "COUPON_OUT_OF_STOCK": return "该优惠券已领完";
+            case "COUPON_NOT_AVAILABLE": case "COUPON_EXPIRED": return "优惠券已失效或不可用，请重新选择";
+            case "COUPON_THRESHOLD_NOT_MET": return "当前金额未达用券门槛";
+            case "COUPON_DISCOUNT_CHANGED": return "优惠金额已变动，请重新确认";
+            case "ORDER_NOT_REVIEWABLE": return "当前订单暂不能评价";
+            case "REVIEW_WINDOW_EXPIRED": return "已超过评价期限";
+            case "REVIEW_ALREADY_SUBMITTED": return "该商品已评价，请勿重复提交";
+            case "REVIEW_IMAGE_IN_USE": return "图片已使用，请重新添加";
+            case "REVIEW_IMAGE_LIMIT_EXCEEDED": return "晒单图片过多，请减少图片后重试";
+            case "INVALID_IMAGE_FORMAT": return "图片格式不支持，请选择静态照片";
+            case "IMAGE_TOO_LARGE": return "图片太大，请选择较小的图片";
             case "PROVIDER_NOT_IMPLEMENTED": return "该服务通道尚未开通，请联系客服";
             case "INVALID_CREDENTIALS": return "手机号或密码错误";
             case "PHONE_ALREADY_REGISTERED": return "该手机号已注册";

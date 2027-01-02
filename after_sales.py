@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import json
+import os
 from typing import Literal
 from uuid import uuid4
 
@@ -202,6 +203,8 @@ def settle_refund(db, result):
     db.execute("""UPDATE orders SET status='REFUNDED',refunded_at=?,refunded_amount_cents=refunded_amount_cents+?,
                   updated_at=? WHERE order_no=?""", (stamp, sale["refund_cents"], stamp, order_no))
     commerce.restore_inventory(db, order_no, stamp)
+    if os.getenv('RAG_COUPON_RETURN_ON_REFUND', '0') == '1' and sale['refund_cents'] == order['paid_amount_cents']:
+        commerce.return_coupon(db, order_no, now())
     commerce.sales(db, order_no, -1)
     commerce.audit(db, order_no, "AFTER_SALE_OPEN", "REFUNDED", "SYSTEM", "system", number, stamp)
 

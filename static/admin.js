@@ -1,6 +1,8 @@
 const $ = id => document.getElementById(id);
 const pages = {
   products: ["商品管理", "维护售价和商品参数，上架后顾客即可咨询。", "M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M8 4l9 5"],
+  coupons: ["优惠券管理", "创建满减券，查看领取和核销情况。停用后，已领取的券仍可使用。", "M3 5h18v5a2 2 0 0 0 0 4v5H3v-5a2 2 0 0 0 0-4z M9 5v3m0 2v4m0 2v3"],
+  reviews: ["买家评价", "回复买家或处理违规评价。隐藏后，评价不再公开，也不计入商品评分。", "M12 3l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z"],
   articles: ["店铺知识库", "公开条款和常见问题供顾客查询，内部手册仅供坐席查看。", "M12 6Q6 3 2 5v15q4-2 10 1 6-3 10-1V5q-4-2-10 1v15"],
   orders: ["发货与物流", "待发货订单填写承运商和运单号，发货后可追加物流节点。", "M2 17V5h12v12H8m6-10h5l3 5v5h-2m-4 0h-2 M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M20 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"],
   sales: ["售后管理", "审核顾客申请，跟进退货签收和退款结果。", "M4 6h13a4 4 0 0 1 4 4v5a4 4 0 0 1-4 4H7 M9 1 4 6l5 5"],
@@ -144,7 +146,7 @@ async function navigate(id) {
   selected = null;
   filter = "全部";
   $("search").value = "";
-  $("search").placeholder = "搜索" + ({products:"商品名称或编号",articles:"条款标题或正文",orders:"订单号或运单号",sales:"订单号或售后单号",ledger:"订单号或交易号",conversations:"会话号或最近消息",tickets:"工单号或客户问题"})[page];
+  $("search").placeholder = "搜索" + ({products:"商品名称或编号",coupons:"券名",reviews:"商品编号或评语",articles:"条款标题或正文",orders:"订单号或运单号",sales:"订单号或售后单号",ledger:"订单号或交易号",conversations:"会话号或最近消息",tickets:"工单号或客户问题"})[page];
   for (const el of document.querySelectorAll("nav button")) el.classList.toggle("active", el.dataset.page === page);
   $("title").textContent = pages[page][0];
   $("description").textContent = pages[page][1];
@@ -158,7 +160,7 @@ async function navigate(id) {
 
 async function refresh(background = false) {
   const here = page;
-  if (here === "sales" || here === "ledger") return refreshTrade(here);
+  if (["sales","ledger","coupons","reviews"].includes(here)) return refreshTrade(here);
   const list = here === "tickets" || here === "conversations";
   const data = await request(here === "tickets" ? "/tickets" : api + (list ? here : "store"));
   if (here !== page) return;
@@ -183,6 +185,8 @@ async function refresh(background = false) {
 }
 
 function tag(row) {
+  if (page === "coupons") return row.status === "ACTIVE" ? "已启用" : "已停用";
+  if (page === "reviews") return row.status === "HIDDEN" ? "已隐藏" : row.merchant_reply ? "已回复" : "待回复";
   if (page === "products") return row.active === false ? "已下架" : "已上架";
   if (page === "articles") return row.active === false ? "已停用" : row.visibility === "public" ? "公开" : "内部";
   if (page === "tickets") return statusNames[row.status];
@@ -199,13 +203,20 @@ function matches(r) {
 }
 
 function render() {
-  const all = rows.filter(matches);
+  const all = rows.filter(matches).filter(r => page !== "reviews" || !reviewRating || r.rating === reviewRating);
   const filters = ["全部",...new Set(rows.map(tag))];
   if (!filters.includes(filter)) filter = "全部";
   $("filters").replaceChildren(...filters.map(name => {
     const count = name === "全部" ? all.length : all.filter(r => tag(r) === name).length;
     return btn(name + " " + count, () => {filter = name; render();}, name === filter ? "active" : "");
   }));
+  if (page === "reviews") {
+    const stars = node("select");
+    stars.setAttribute("aria-label","评价星级");
+    for (let n=0; n<=5; n++) stars.add(new Option(n ? n+" 星" : "全部星级",n,false,n === reviewRating));
+    stars.onchange = () => { reviewRating = Number(stars.value); render(); };
+    $("filters").append(stars);
+  }
   const visible = all.filter(r => filter === "全部" || tag(r) === filter);
   const content = $("content");
   if (!visible.length) {
@@ -214,6 +225,7 @@ function render() {
     content.replaceChildren(node("div",rows.length ? "没有匹配的记录，请调整搜索或筛选条件。" : hints[page] || "暂无记录","empty"));
     return;
   }
+  if (page === "coupons" || page === "reviews") return customerRows(visible);
   if (page === "tickets" || page === "conversations") return inbox(visible);
   if (page === "sales" || page === "ledger") return tradeRows(visible);
   const headers = {
@@ -355,14 +367,15 @@ async function variants(row) {
   },"保存分类");
 }
 
+function option(label,key,entries,value) {
+  const wrapper = node("label",label), select = node("select");
+  select.name = key;
+  for (const [text,id] of entries) select.add(new Option(text,id,false,id === value));
+  wrapper.append(select);
+  return wrapper;
+}
+
 function editSku(path,images,sku) {
-  const option = (label,key,entries,value) => {
-    const wrapper = node("label",label), select = node("select");
-    select.name = key;
-    for (const [text,id] of entries) select.add(new Option(text,id,false,id === value));
-    wrapper.append(select);
-    return wrapper;
-  };
   const pictures = [["跟随商品主图",""],...images.map((image,index) => [index ? "详情图 "+index : "当前主图",image.url])];
   if (sku?.image_url && !pictures.some(entry => entry[1] === sku.image_url)) pictures.push(["原规格图",sku.image_url]);
   const attrs = Object.entries(sku?.spec_attrs || {}).map(pair => pair.join("：")).join("\n");
@@ -582,7 +595,7 @@ function shipment(r) {
 
 async function refreshTrade(here) {
   const ledger = here === "ledger";
-  const path = shopApi() + (ledger ? "reconciliation/items" : "after-sales");
+  const path = shopApi() + (ledger ? "reconciliation/items" : here === "sales" ? "after-sales" : here);
   const records = [];
   for (let index = 1; ; index++) {
     const result = await request(path + "?page_size=50&page=" + index);
@@ -594,6 +607,7 @@ async function refreshTrade(here) {
   if (page !== here) return;
   rows = records;
   $("actions").replaceChildren(btn("刷新",refresh));
+  if (here === "coupons") $("actions").append(btn("＋ 新建满减券",() => couponDialog(),"primary"));
   if (ledger) {
     $("totals").hidden = false;
     $("totals").replaceChildren(...[
@@ -671,6 +685,87 @@ function saleDialog(r, reject=false) {
   else fields.push(node("p",r.type === "REFUND_ONLY" ? "退款成功后将回补库存。" : "退货退款不会自动回补库存，请验货后手动处理。"));
   modal(title,fields,v => request(shopApi()+"after-sales/"+r.after_sale_no+"/"+action,"POST",
     retry ? {} : reject ? {decision:"REJECT",...v} : {decision:"APPROVE",return_address:address ? v : undefined}),title);
+}
+
+let reviewRating = 0;
+
+function customerRows(items) {
+  const coupons = page === "coupons", content = $("content");
+  const headers = coupons ? ["券名与有效期","使用条件","已领 / 总量","状态","操作"] :
+    ["商品与买家","评价与回复","评分","状态","操作"];
+  content.replaceChildren(group("data head",...headers.map(h => node("div",h))));
+  for (const r of items) {
+    const controls = group("choices"), state = group("",node("span",tag(r),"status"));
+    const path = shopApi()+page+"/"+r.id;
+    if (coupons) {
+      const dates = r.valid_days ? "领取后 "+r.valid_days+" 天有效" :
+        [r.valid_from,r.valid_until].map(s => new Date(s).toLocaleString()).join(" 至 ");
+      const toggle = r.status === "ACTIVE" ? "停用" : "启用";
+      controls.append(btn("编辑",() => couponDialog(r),"plain"),btn(toggle,async () => {
+        await request(path,"PUT",{status:r.status === "ACTIVE" ? "DISABLED" : "ACTIVE"});
+        await refresh();
+      },"plain"));
+      content.append(group("data",group("",node("strong",r.name),node("span",dates,"small")),
+        group("",node("div","满 "+money(r.min_spend_cents)+" 减 "+money(r.discount_cents)),
+          node("span","每人限 "+r.per_user_limit+" 张","small")),
+        group("",node("div",r.claimed_count+" / "+r.total_quota),node("span","剩余 "+r.remaining_quota+" · 已用 "+r.used_count,"small")),
+        state,controls));
+    } else {
+      const hidden = r.status === "HIDDEN", action = hidden ? "恢复展示" : "隐藏评价";
+      const text = group("",node("div",r.content || "该买家未填写文字评价"));
+      for (const image of r.images) {
+        const link = node("a"), thumb = node("img");
+        link.href = thumb.src = image.url;
+        link.target = "_blank";
+        link.rel = "noopener";
+        thumb.alt = "查看晒单图";
+        thumb.loading = "lazy";
+        link.append(thumb);
+        text.append(link);
+      }
+      if (r.merchant_reply) text.append(node("span","商家回复："+r.merchant_reply,"small"));
+      if (r.hidden_reason) state.append(node("span",r.hidden_reason,"small"));
+      controls.append(btn(r.merchant_reply ? "编辑回复" : "回复",() => modal("回复买家",[
+        node("p",r.content),field("公开回复（1–500 字）","reply",r.merchant_reply,"textarea")
+      ],v => request(path+"/reply","PUT",v)),"plain"),btn(action,() => modal(action,[
+        hidden ? node("p","恢复后将重新计入商品评分。") : field("内部原因（选填，最多 120 字）","reason","","text",false)
+      ],v => request(path+"/visibility","PUT",{visible:hidden,...v}),action),"plain"));
+      content.append(group("data",group("",node("strong",r.product_code+" · "+r.sku_name_snapshot),
+        node("span",r.author_name+" · "+new Date(r.created_at).toLocaleString(),"small")),text,
+        node("div",r.rating+" 星"),state,controls));
+    }
+  }
+}
+
+function couponDialog(r) {
+  const fields = [field("券名（2–40 字）","name",r?.name),field("发行总量（1–100000 张）","total_quota",r?.total_quota,"number")];
+  if (r?.claimed_count) {
+    fields.push(node("p","已有 "+r.claimed_count+" 张被领取，不能再修改满减条件、限领张数和有效期。"));
+  } else {
+    const validity = option("有效期","validity_type",[["领取后生效","DAYS_AFTER_CLAIM"],["固定起止时间","FIXED_RANGE"]],r?.validity_type);
+    const days = field("领取后有效天数（1–365）","valid_days",r?.valid_days || 7,"number");
+    const range = ["valid_from","valid_until"].map((key,i) => {
+      const date = r?.[key] && new Date(r[key]);
+      const local = date && new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+      return field((i ? "截止" : "开始")+"时间（本地时间）",key,local,"datetime-local");
+    });
+    const select = validity.querySelector("select");
+    select.onchange = () => {
+      const fixed = select.value === "FIXED_RANGE";
+      days.hidden = days.querySelector("input").disabled = fixed;
+      for (const el of range) el.hidden = el.querySelector("input").disabled = !fixed;
+    };
+    select.onchange();
+    fields.push(field("满多少分可用（至少 2 分）","min_spend_cents",r?.min_spend_cents,"number"),
+      field("减免金额（分，须低于门槛）","discount_cents",r?.discount_cents,"number"),
+      field("每人限领（1–20 张）","per_user_limit",r?.per_user_limit || 1,"number"),validity,days,...range);
+  }
+  modal(r ? "编辑满减券" : "新建满减券",fields,v => {
+    for (const key of ["total_quota","min_spend_cents","discount_cents","per_user_limit","valid_days"])
+      if (key in v) v[key] = Number(v[key]);
+    for (const key of ["valid_from","valid_until"]) if (key in v) v[key] = new Date(v[key]).toISOString();
+    return request(shopApi()+"coupons"+(r ? "/"+r.id : ""),r ? "PUT" : "POST",v);
+  });
 }
 
 if (token) login(true);

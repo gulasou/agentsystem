@@ -32,6 +32,9 @@ import merchant
 import migration
 import catalog
 import cart
+import coupons
+import favorites
+import reviews
 import media
 import production
 import shop
@@ -217,6 +220,9 @@ app = FastAPI(title="商家智能客服（本地演示）", lifespan=lifespan, d
 app.include_router(customer.router)
 app.include_router(commerce.router)
 app.include_router(cart.router)
+app.include_router(coupons.router)
+app.include_router(favorites.router)
+app.include_router(reviews.router)
 app.include_router(media.router)
 app.include_router(payments.router)
 app.include_router(after_sales.router)
@@ -652,6 +658,8 @@ admin = APIRouter(prefix="/admin/api", dependencies=[Depends(require_agent)])
 admin.include_router(payments.admin)
 admin.include_router(catalog.admin)
 admin.include_router(media.admin)
+admin.include_router(coupons.admin)
+admin.include_router(reviews.admin)
 admin.include_router(after_sales.admin)
 admin.get("/stores/{store_id}/orders")(commerce.merchant_orders)
 admin.get("/stores/{store_id}/orders/{order_no}")(commerce.merchant_order)
